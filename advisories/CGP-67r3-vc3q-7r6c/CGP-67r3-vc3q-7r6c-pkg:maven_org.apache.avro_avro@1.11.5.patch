@@ -1,0 +1,351 @@
+From 3c7beacf439d6d5c8dd3fee963c5348e4aed4317 Mon Sep 17 00:00:00 2001
+From: Chainguard Remediation <noreply@chainguard.dev>
+Date: Tue, 8 Dec 2026 16:32:21 -0500
+Subject: [PATCH] Load classes named by java-class in ReflectData without
+ initializing them
+
+ReflectData.getClassProp loaded the class named by a schema's java-class
+or java-element-class property with initialization enabled. Reading a
+bytes value with ReflectDatumReader only checks isArray() on that class.
+Even so, a schema from untrusted input (such as one embedded in a data
+file) could make it run the static initializer of any class on the
+classpath.
+
+getClassProp now loads the class with Class.forName(name, false, loader),
+with the same class loaders in the same order. ReflectDatumReader.newArray
+now rejects an array java-class that is neither a Collection nor a Map
+with AvroRuntimeException before it makes an instance, because such a
+class cannot hold the array.
+
+Tests: TestReflectJavaClassInitialization (six fail before the fix, and
+five tests of unchanged behaviour pass before and after).
+
+Cve-Finding: CGP-67r3-vc3q-7r6c
+---
+ .../org/apache/avro/reflect/ReflectData.java  |  32 ++-
+ .../avro/reflect/ReflectDatumReader.java      |   4 +
+ .../TestReflectJavaClassInitialization.java   | 247 ++++++++++++++++++
+ 3 files changed, 282 insertions(+), 1 deletion(-)
+ create mode 100644 lang/java/avro/src/test/java/org/apache/avro/reflect/TestReflectJavaClassInitialization.java
+
+diff --git a/lang/java/avro/src/main/java/org/apache/avro/reflect/ReflectData.java b/lang/java/avro/src/main/java/org/apache/avro/reflect/ReflectData.java
+index 8cfbdb052..6870acc11 100644
+--- a/lang/java/avro/src/main/java/org/apache/avro/reflect/ReflectData.java
++++ b/lang/java/avro/src/main/java/org/apache/avro/reflect/ReflectData.java
+@@ -437,7 +437,7 @@ public class ReflectData extends SpecificData {
+     if (c != null)
+       return c;
+     try {
+-      c = ClassUtils.forName(name);
++      c = loadWithoutInitializing(name);
+       CLASS_CACHE.put(name, c);
+     } catch (ClassNotFoundException e) {
+       throw new AvroRuntimeException(e);
+@@ -445,6 +445,36 @@ public class ReflectData extends SpecificData {
+     return c;
+   }
+ 
++  /**
++   * Loads the class named by a schema property without running its static
++   * initializer: the class is only inspected (for example with {@code isArray()})
++   * unless and until it is actually instantiated. The class loaders are tried in
++   * the same order as {@link ClassUtils#forName(String)}.
++   */
++  private static Class<?> loadWithoutInitializing(String name) throws ClassNotFoundException {
++    Class<?> c = null;
++    ClassLoader loader = ReflectData.class.getClassLoader();
++    if (loader != null) {
++      c = tryLoad(name, loader);
++    }
++    ClassLoader context = Thread.currentThread().getContextClassLoader();
++    if (c == null && context != null) {
++      c = tryLoad(name, context);
++    }
++    if (c == null) {
++      throw new ClassNotFoundException("Failed to load class" + name);
++    }
++    return c;
++  }
++
++  private static Class<?> tryLoad(String name, ClassLoader loader) {
++    try {
++      return Class.forName(name, false, loader);
++    } catch (ClassNotFoundException e) {
++      return null;
++    }
++  }
++
+   private static final Class BYTES_CLASS = byte[].class;
+   private static final IdentityHashMap<Class, Class> ARRAY_CLASSES;
+ 
+diff --git a/lang/java/avro/src/main/java/org/apache/avro/reflect/ReflectDatumReader.java b/lang/java/avro/src/main/java/org/apache/avro/reflect/ReflectDatumReader.java
+index ebdca36cc..6c463fe62 100644
+--- a/lang/java/avro/src/main/java/org/apache/avro/reflect/ReflectDatumReader.java
++++ b/lang/java/avro/src/main/java/org/apache/avro/reflect/ReflectDatumReader.java
+@@ -104,6 +104,10 @@ public class ReflectDatumReader<T> extends SpecificDatumReader<T> {
+       if (collectionClass.isAssignableFrom(HashMap.class))
+         return new HashMap<>();
+ 
++      if (!Collection.class.isAssignableFrom(collectionClass) && !Map.class.isAssignableFrom(collectionClass)) {
++        // never instantiate (and so initialize) a class that cannot hold the array
++        throw new AvroRuntimeException("Array class is not a Collection or Map: " + collectionClass.getName());
++      }
+       return SpecificData.newInstance(collectionClass, schema);
+     }
+ 
+diff --git a/lang/java/avro/src/test/java/org/apache/avro/reflect/TestReflectJavaClassInitialization.java b/lang/java/avro/src/test/java/org/apache/avro/reflect/TestReflectJavaClassInitialization.java
+new file mode 100644
+index 000000000..306e53a10
+--- /dev/null
++++ b/lang/java/avro/src/test/java/org/apache/avro/reflect/TestReflectJavaClassInitialization.java
+@@ -0,0 +1,247 @@
++/*
++ * Licensed to the Apache Software Foundation (ASF) under one
++ * or more contributor license agreements.  See the NOTICE file
++ * distributed with this work for additional information
++ * regarding copyright ownership.  The ASF licenses this file
++ * to you under the Apache License, Version 2.0 (the
++ * "License"); you may not use this file except in compliance
++ * with the License.  You may obtain a copy of the License at
++ *
++ *     https://www.apache.org/licenses/LICENSE-2.0
++ *
++ * Unless required by applicable law or agreed to in writing, software
++ * distributed under the License is distributed on an "AS IS" BASIS,
++ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++ * See the License for the specific language governing permissions and
++ * limitations under the License.
++ */
++package org.apache.avro.reflect;
++
++import static org.junit.jupiter.api.Assertions.assertArrayEquals;
++import static org.junit.jupiter.api.Assertions.assertEquals;
++import static org.junit.jupiter.api.Assertions.assertFalse;
++import static org.junit.jupiter.api.Assertions.assertInstanceOf;
++import static org.junit.jupiter.api.Assertions.assertThrows;
++
++import java.io.ByteArrayInputStream;
++import java.io.ByteArrayOutputStream;
++import java.io.IOException;
++import java.nio.ByteBuffer;
++import java.util.ArrayList;
++import java.util.Arrays;
++import java.util.LinkedList;
++import java.util.List;
++import java.util.Set;
++import java.util.concurrent.ConcurrentHashMap;
++
++import org.apache.avro.AvroRuntimeException;
++import org.apache.avro.Schema;
++import org.apache.avro.file.DataFileStream;
++import org.apache.avro.file.DataFileWriter;
++import org.apache.avro.generic.GenericDatumWriter;
++import org.apache.avro.io.BinaryEncoder;
++import org.apache.avro.io.DecoderFactory;
++import org.apache.avro.io.EncoderFactory;
++import org.junit.jupiter.api.Test;
++
++/**
++ * ReflectData.getClassProp loads the class named by a schema's
++ * {@code java-class} or {@code java-element-class} property without
++ * initializing it. Reading a bytes value, creating an array of the element
++ * class and {@link ReflectData#getClass} only inspect that class, so its static
++ * initializer must not run. An array {@code java-class} that is not a
++ * Collection or a Map is rejected before an instance is created.
++ */
++public class TestReflectJavaClassInitialization {
++
++  /** Names of the gadget classes whose static initializer has run. */
++  static final Set<String> INITIALIZED = ConcurrentHashMap.newKeySet();
++
++  // every test uses a class of its own, so that one test cannot initialize
++  // another's
++  public static class GadgetBytes {
++    static {
++      INITIALIZED.add("GadgetBytes");
++    }
++  }
++
++  public static class GadgetBytesUnion {
++    static {
++      INITIALIZED.add("GadgetBytesUnion");
++    }
++  }
++
++  public static class GadgetBytesFile {
++    static {
++      INITIALIZED.add("GadgetBytesFile");
++    }
++  }
++
++  public static class GadgetElement {
++    static {
++      INITIALIZED.add("GadgetElement");
++    }
++  }
++
++  public static class GadgetGetClass {
++    static {
++      INITIALIZED.add("GadgetGetClass");
++    }
++  }
++
++  public static class GadgetNotACollection {
++    static {
++      INITIALIZED.add("GadgetNotACollection");
++    }
++  }
++
++  private static String name(Class<?> c) {
++    return c.getName();
++  }
++
++  private static Schema withClass(String type, Class<?> c) {
++    return new Schema.Parser().parse("{\"type\":\"" + type + "\",\"java-class\":\"" + name(c) + "\"}");
++  }
++
++  private static byte[] bytesDatum(byte[] value) throws IOException {
++    ByteArrayOutputStream out = new ByteArrayOutputStream();
++    BinaryEncoder e = EncoderFactory.get().binaryEncoder(out, null);
++    e.writeBytes(value);
++    e.flush();
++    return out.toByteArray();
++  }
++
++  private static Object read(Schema schema, byte[] data) throws IOException {
++    return new ReflectDatumReader<>(schema).read(null, DecoderFactory.get().binaryDecoder(data, null));
++  }
++
++  private static void assertNotInitialized(String gadget) {
++    assertFalse(INITIALIZED.contains(gadget), "static initializer of " + gadget + " ran");
++  }
++
++  // ---- fix tests: fail before the fix, pass after ----
++
++  @Test
++  void bytesJavaClassIsNotInitialized() throws IOException {
++    Schema schema = withClass("bytes", GadgetBytes.class);
++    Object result = read(schema, bytesDatum(new byte[] { 1, 2 }));
++    assertInstanceOf(ByteBuffer.class, result);
++    assertNotInitialized("GadgetBytes");
++  }
++
++  @Test
++  void bytesJavaClassInUnionIsNotInitialized() throws IOException {
++    Schema bytes = withClass("bytes", GadgetBytesUnion.class);
++    Schema union = Schema.createUnion(Schema.create(Schema.Type.NULL), bytes);
++    ByteArrayOutputStream out = new ByteArrayOutputStream();
++    BinaryEncoder e = EncoderFactory.get().binaryEncoder(out, null);
++    e.writeIndex(1);
++    e.writeBytes(new byte[] { 3 });
++    e.flush();
++    read(union, out.toByteArray());
++    assertNotInitialized("GadgetBytesUnion");
++  }
++
++  @Test
++  void bytesJavaClassFromDataFileSchemaIsNotInitialized() throws IOException {
++    // the schema is taken from the (untrusted) file, as DataFileStream does
++    Schema schema = withClass("bytes", GadgetBytesFile.class);
++    ByteArrayOutputStream out = new ByteArrayOutputStream();
++    try (DataFileWriter<Object> w = new DataFileWriter<>(new GenericDatumWriter<>(schema))) {
++      w.create(schema, out);
++      w.append(ByteBuffer.wrap(new byte[] { 4, 5 }));
++    }
++    try (DataFileStream<Object> in = new DataFileStream<>(new ByteArrayInputStream(out.toByteArray()),
++        new ReflectDatumReader<>())) {
++      assertEquals(ByteBuffer.wrap(new byte[] { 4, 5 }), in.next());
++    }
++    assertNotInitialized("GadgetBytesFile");
++  }
++
++  @Test
++  void arrayJavaElementClassIsNotInitialized() throws IOException {
++    Schema schema = new Schema.Parser().parse(
++        "{\"type\":\"array\",\"items\":\"string\",\"java-element-class\":\"" + name(GadgetElement.class) + "\"}");
++    ByteArrayOutputStream out = new ByteArrayOutputStream();
++    BinaryEncoder e = EncoderFactory.get().binaryEncoder(out, null);
++    e.writeArrayStart();
++    e.setItemCount(0);
++    e.writeArrayEnd();
++    e.flush();
++    // an empty array is created as an array of the element class
++    Object result = read(schema, out.toByteArray());
++    assertEquals(GadgetElement.class, result.getClass().getComponentType());
++    assertNotInitialized("GadgetElement");
++  }
++
++  @Test
++  void getClassOfStringJavaClassIsNotInitialized() {
++    Schema schema = withClass("string", GadgetGetClass.class);
++    assertEquals(GadgetGetClass.class, ReflectData.get().getClass(schema));
++    assertNotInitialized("GadgetGetClass");
++  }
++
++  @Test
++  void arrayJavaClassThatIsNotACollectionIsRejectedAndNotInitialized() throws IOException {
++    Schema schema = new Schema.Parser()
++        .parse("{\"type\":\"array\",\"items\":\"string\",\"java-class\":\"" + name(GadgetNotACollection.class) + "\"}");
++    ByteArrayOutputStream out = new ByteArrayOutputStream();
++    BinaryEncoder e = EncoderFactory.get().binaryEncoder(out, null);
++    e.writeArrayStart();
++    e.setItemCount(0);
++    e.writeArrayEnd();
++    e.flush();
++    byte[] data = out.toByteArray();
++    Schema s = schema;
++    assertThrows(AvroRuntimeException.class, () -> read(s, data));
++    assertNotInitialized("GadgetNotACollection");
++  }
++
++  // ---- behaviour tests: pass before and after ----
++
++  @Test
++  void bytesWithArrayJavaClassStillReadAsByteArray() throws IOException {
++    Schema schema = new Schema.Parser().parse("{\"type\":\"bytes\",\"java-class\":\"[B\"}");
++    Object result = read(schema, bytesDatum(new byte[] { 1, 2, 3 }));
++    assertArrayEquals(new byte[] { 1, 2, 3 }, (byte[]) result);
++  }
++
++  @Test
++  void bytesWithoutJavaClassStillReadAsByteBuffer() throws IOException {
++    Schema schema = Schema.create(Schema.Type.BYTES);
++    assertEquals(ByteBuffer.wrap(new byte[] { 9 }), read(schema, bytesDatum(new byte[] { 9 })));
++  }
++
++  @Test
++  void bytesWithNonArrayJavaClassStillReadAsByteBuffer() throws IOException {
++    Schema schema = withClass("bytes", String.class);
++    assertEquals(ByteBuffer.wrap(new byte[] { 9 }), read(schema, bytesDatum(new byte[] { 9 })));
++  }
++
++  @Test
++  void unknownJavaClassStillFails() {
++    Schema schema = new Schema.Parser().parse("{\"type\":\"bytes\",\"java-class\":\"no.such.Clazz\"}");
++    assertThrows(AvroRuntimeException.class, () -> read(schema, bytesDatum(new byte[] { 1 })));
++  }
++
++  @Test
++  void collectionJavaClassStillInstantiated() throws IOException {
++    for (Class<?> c : Arrays.asList(ArrayList.class, LinkedList.class)) {
++      Schema schema = new Schema.Parser()
++          .parse("{\"type\":\"array\",\"items\":\"string\",\"java-class\":\"" + name(c) + "\"}");
++      ByteArrayOutputStream out = new ByteArrayOutputStream();
++      BinaryEncoder e = EncoderFactory.get().binaryEncoder(out, null);
++      e.writeArrayStart();
++      e.setItemCount(2);
++      e.startItem();
++      e.writeString("a");
++      e.startItem();
++      e.writeString("b");
++      e.writeArrayEnd();
++      e.flush();
++      Object result = read(schema, out.toByteArray());
++      assertEquals(c, result.getClass());
++      assertEquals(Arrays.asList("a", "b"), new ArrayList<>((List<?>) result));
++    }
++  }
++}
+-- 
+2.56.1
+

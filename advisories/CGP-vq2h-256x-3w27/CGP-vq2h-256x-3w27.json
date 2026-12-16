@@ -1,0 +1,51 @@
+{
+  "id": "CGP-vq2h-256x-3w27",
+  "schema_version": "1.6.0",
+  "summary": "XXE via JAXPXPathEngine due to raw InputSource bypassing DBF hardening",
+  "details": "### Root Cause\n`JAXPXPathEngine` converts the input `Source` to a raw `InputSource` and passes it directly to `XPath.evaluate()`. The JDK's internal XPath implementation then instantiates its own unconfigured `DocumentBuilder` to parse the document, completely bypassing the library's `DocumentBuilderFactory` hardening.\n\n### Attack Vectors\n- **Local File Disclosure**: Attacker passes a crafted XML document with external entities to the XPath engine, which parses it and resolves the entities.\n\n### Remediation\nParse the `Source` into a DOM `Node` using a hardened `DocumentBuilder` (via `Convert.toDocument`) before passing it to `XPath.evaluate()`.",
+  "severity": [
+    {
+      "type": "CVSS_V3",
+      "score": "CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:N/A:N"
+    }
+  ],
+  "affected": [
+    {
+      "package": {
+        "ecosystem": "Maven",
+        "name": "org.xmlunit:xmlunit-core",
+        "purl": "pkg:maven/org.xmlunit/xmlunit-core"
+      },
+      "ranges": [
+        {
+          "type": "ECOSYSTEM",
+          "events": [
+            {
+              "introduced": "0"
+            },
+            {
+              "fixed": "2.13.0"
+            }
+          ]
+        }
+      ],
+      "database_specific": {
+        "cwe_ids": [
+          "CWE-611"
+        ],
+        "sink_locator": [
+          {
+            "class": "org.xmlunit.xpath.JAXPXPathEngine",
+            "method": "selectNodes(String, Source)",
+            "file_line": "xmlunit-core/src/main/java/org/xmlunit/xpath/JAXPXPathEngine.java:52-54,60-69,75-81"
+          }
+        ]
+      }
+    }
+  ],
+  "published": "2026-12-16T16:00:00Z",
+  "modified": "2026-12-16T16:00:00Z",
+  "database_specific": {
+    "severity": "HIGH"
+  }
+}
