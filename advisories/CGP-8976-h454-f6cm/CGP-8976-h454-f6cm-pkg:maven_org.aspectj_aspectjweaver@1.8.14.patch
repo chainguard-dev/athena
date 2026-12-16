@@ -1,0 +1,299 @@
+From 5bfd4a71bf7f249582b942c89e2fd3e705d1f346 Mon Sep 17 00:00:00 2001
+From: Chainguard Remediation <noreply@chainguard.dev>
+Date: Mon, 7 Dec 2026 16:46:29 -0500
+Subject: [PATCH] Require an explicit directory for the shared weaving cache
+
+With aj.weaving.cache.enabled=true and aj.weaving.cache.impl=shared,
+SimpleCacheFactory fell back to the world-writable /tmp/ when
+aj.weaving.cache.dir was not set. SimpleCache keeps cache.idx and the
+cached woven class bytes in that directory and loads them, so another
+local user could create those files before the weaving JVM did. The
+weaver then defined the planted bytes as the woven form of a class,
+which runs that user's code as the user of the weaving JVM. The same
+files can also make the weaver skip the aspects for chosen classes.
+
+The shared cache now stays off, with a message on System.err, when the
+directory property is unset or empty. isEnabled() and
+createSimpleCache() agree, so the callers in Aj and WeavingAdaptor never
+see an enabled cache with no instance. PATH_DEFAULT and path stay for
+API compatibility.
+
+Deployments that enabled the shared cache without a directory now weave
+uncached instead of caching in /tmp/. To keep the cache, set
+aj.weaving.cache.dir to a directory that only the JVM's user can write.
+AspectJ 1.9.27 fixed the same default by moving it to a per-user
+directory.
+
+Cve-Finding: CGP-8976-h454-f6cm
+---
+ .../tools/cache/SimpleCacheFactory.java       |  54 +++++--
+ .../weaver/tools/cache/CacheTests.java        |   1 +
+ .../tools/cache/SimpleCacheFactoryTest.java   | 149 ++++++++++++++++++
+ 3 files changed, 189 insertions(+), 15 deletions(-)
+ create mode 100644 weaver/testsrc/org/aspectj/weaver/tools/cache/SimpleCacheFactoryTest.java
+
+diff --git a/weaver/src/org/aspectj/weaver/tools/cache/SimpleCacheFactory.java b/weaver/src/org/aspectj/weaver/tools/cache/SimpleCacheFactory.java
+index 49569dd0e..33fd9f2a1 100644
+--- a/weaver/src/org/aspectj/weaver/tools/cache/SimpleCacheFactory.java
++++ b/weaver/src/org/aspectj/weaver/tools/cache/SimpleCacheFactory.java
+@@ -41,17 +41,16 @@ public class SimpleCacheFactory {
+ 				return null;
+ 			}
+ 
+-			try {
+-				path = System.getProperty(CACHE_DIR);
+-				if (path == null){
+-					path = PATH_DEFAULT;
+-				}
+-				
+-			} catch (Throwable t) {
+-				path=PATH_DEFAULT;
+-				t.printStackTrace();
+-				Dump.dumpWithException(t);
++			// The cache holds bytes that are loaded as woven classes, so it must live in a directory the deployer
++			// names explicitly: there is no default location (such as the shared /tmp/) that other users could write to.
++			String dir = getConfiguredDir();
++			if (dir == null) {
++				// the property was cleared after the cache was enabled
++				enabled = false;
++				reportMissingDirectory();
++				return null;
+ 			}
++			path = dir;
+ 			File f = new File(path);
+ 			if (!f.exists()){
+ 				f.mkdir();
+@@ -63,33 +62,58 @@ public class SimpleCacheFactory {
+ 	}
+ 
+ 	private static void determineIfEnabled() {
++		// Work the result out in a local: isEnabled() is not synchronized, so 'enabled' must never be true while there is
++		// no usable cache directory, not even transiently.
++		boolean e = BYDEFAULT;
+ 		try {
+ 			String property = System.getProperty(CACHE_ENABLED_PROPERTY);
+ 			if (property == null ){
+-				enabled = BYDEFAULT;
++				e = BYDEFAULT;
+ 			}
+ 			else if (property.equalsIgnoreCase("true")){
+ 				
+ 					String impl = System.getProperty(CACHE_IMPL);
+ 					if (SimpleCache.IMPL_NAME.equals(impl)){
+-						enabled = true;
++						e = true;
+ 					}
+ 					else{
+-						enabled = BYDEFAULT;
++						e = BYDEFAULT;
+ 					}
+ 			}
+ 			else{
+-				enabled = BYDEFAULT;
++				e = BYDEFAULT;
+ 			}
+ 			
+ 		} catch (Throwable t) {
+-			enabled=BYDEFAULT;
++			e = BYDEFAULT;
+ 			System.err.println("Error creating cache");
+ 			t.printStackTrace();
+ 			Dump.dumpWithException(t);
+ 		}
++		if (e && getConfiguredDir() == null) {
++			e = false;
++			reportMissingDirectory();
++		}
++		enabled = e;
+ 		determinedIfEnabled = true;
+ 	}
++
++	private static String getConfiguredDir() {
++		try {
++			String dir = System.getProperty(CACHE_DIR);
++			if (dir != null && dir.trim().length() > 0) {
++				return dir;
++			}
++		} catch (Throwable t) {
++			t.printStackTrace();
++			Dump.dumpWithException(t);
++		}
++		return null;
++	}
++
++	private static void reportMissingDirectory() {
++		System.err.println("The shared weaving cache is disabled: set -D" + CACHE_DIR + "=<directory> to a private directory to use it");
++	}
+ 	
+ 	// Should behave ok with two threads going through here, well whoever gets there first will set determinedIfEnabled but only after
+ 	// it has set 'enabled' to the right value.
+diff --git a/weaver/testsrc/org/aspectj/weaver/tools/cache/CacheTests.java b/weaver/testsrc/org/aspectj/weaver/tools/cache/CacheTests.java
+index b59665b4e..a0184258d 100644
+--- a/weaver/testsrc/org/aspectj/weaver/tools/cache/CacheTests.java
++++ b/weaver/testsrc/org/aspectj/weaver/tools/cache/CacheTests.java
+@@ -21,6 +21,7 @@ public class CacheTests {
+ 	public static Test suite() {
+ 		TestSuite suite = new TestSuite(CacheTests.class.getName());
+ 		suite.addTestSuite(SimpleClassCacheTest.class);
++		suite.addTestSuite(SimpleCacheFactoryTest.class);
+ 		suite.addTestSuite(WeavedClassCacheTest.class);
+ 		suite.addTestSuite(DefaultCacheKeyResolverTest.class);
+ 		suite.addTestSuite(DefaultFileCacheBackingTest.class);
+diff --git a/weaver/testsrc/org/aspectj/weaver/tools/cache/SimpleCacheFactoryTest.java b/weaver/testsrc/org/aspectj/weaver/tools/cache/SimpleCacheFactoryTest.java
+new file mode 100644
+index 000000000..da45f0b9d
+--- /dev/null
++++ b/weaver/testsrc/org/aspectj/weaver/tools/cache/SimpleCacheFactoryTest.java
+@@ -0,0 +1,149 @@
++/*******************************************************************************
++ * Copyright (c) 2012 Contributors.
++ * All rights reserved.
++ * This program and the accompanying materials are made available
++ * under the terms of the Eclipse Public License v1.0
++ * which accompanies this distribution and is available at
++ * http://eclipse.org/legal/epl-v10.html
++ *******************************************************************************/
++
++package org.aspectj.weaver.tools.cache;
++
++import java.io.File;
++import java.lang.reflect.Field;
++
++import junit.framework.TestCase;
++
++/**
++ * The shared (simple) cache must only be used from a directory the deployer names explicitly; it must never fall back to a
++ * shared location such as /tmp/.
++ */
++public class SimpleCacheFactoryTest extends TestCase {
++
++	private String oldEnabled, oldImpl, oldDir;
++	private File tmpDir;
++
++	protected void setUp() throws Exception {
++		super.setUp();
++		oldEnabled = System.getProperty(SimpleCacheFactory.CACHE_ENABLED_PROPERTY);
++		oldImpl = System.getProperty(SimpleCacheFactory.CACHE_IMPL);
++		oldDir = System.getProperty(SimpleCacheFactory.CACHE_DIR);
++		resetFactory();
++	}
++
++	protected void tearDown() throws Exception {
++		restore(SimpleCacheFactory.CACHE_ENABLED_PROPERTY, oldEnabled);
++		restore(SimpleCacheFactory.CACHE_IMPL, oldImpl);
++		restore(SimpleCacheFactory.CACHE_DIR, oldDir);
++		resetFactory();
++		if (tmpDir != null) {
++			File[] files = tmpDir.listFiles();
++			if (files != null) {
++				for (int i = 0; i < files.length; i++) {
++					files[i].delete();
++				}
++			}
++			tmpDir.delete();
++		}
++		super.tearDown();
++	}
++
++	private static void restore(String key, String value) {
++		if (value == null) {
++			System.getProperties().remove(key);
++		} else {
++			System.setProperty(key, value);
++		}
++	}
++
++	private static void setStatic(String name, Object value) throws Exception {
++		Field f = SimpleCacheFactory.class.getDeclaredField(name);
++		f.setAccessible(true);
++		f.set(null, value);
++	}
++
++	private static void resetFactory() throws Exception {
++		setStatic("lacache", null);
++		setStatic("determinedIfEnabled", Boolean.FALSE);
++		setStatic("enabled", Boolean.FALSE);
++		setStatic("path", SimpleCacheFactory.PATH_DEFAULT);
++	}
++
++	public void testNoDirectoryMeansNoSharedCache() throws Exception {
++		System.setProperty(SimpleCacheFactory.CACHE_ENABLED_PROPERTY, "true");
++		System.setProperty(SimpleCacheFactory.CACHE_IMPL, SimpleCache.IMPL_NAME);
++		System.getProperties().remove(SimpleCacheFactory.CACHE_DIR);
++
++		assertNull("No cache without an explicit directory", SimpleCacheFactory.createSimpleCache());
++		assertFalse("isEnabled must agree with createSimpleCache", SimpleCacheFactory.isEnabled());
++	}
++
++	public void testEmptyDirectoryMeansNoSharedCache() throws Exception {
++		System.setProperty(SimpleCacheFactory.CACHE_ENABLED_PROPERTY, "true");
++		System.setProperty(SimpleCacheFactory.CACHE_IMPL, SimpleCache.IMPL_NAME);
++		System.setProperty(SimpleCacheFactory.CACHE_DIR, "");
++
++		assertFalse(SimpleCacheFactory.isEnabled());
++		assertNull(SimpleCacheFactory.createSimpleCache());
++	}
++
++	public void testExplicitDirectoryStillWorks() throws Exception {
++		tmpDir = new File(System.getProperty("java.io.tmpdir"), "ajsimplecachefactory-" + System.nanoTime());
++		assertTrue(tmpDir.mkdirs());
++		System.setProperty(SimpleCacheFactory.CACHE_ENABLED_PROPERTY, "true");
++		System.setProperty(SimpleCacheFactory.CACHE_IMPL, SimpleCache.IMPL_NAME);
++		System.setProperty(SimpleCacheFactory.CACHE_DIR, tmpDir.getPath());
++
++		assertTrue(SimpleCacheFactory.isEnabled());
++		SimpleCache cache = SimpleCacheFactory.createSimpleCache();
++		assertNotNull(cache);
++		assertSame(cache, SimpleCacheFactory.createSimpleCache());
++	}
++
++	public void testDisabledByDefault() throws Exception {
++		System.getProperties().remove(SimpleCacheFactory.CACHE_ENABLED_PROPERTY);
++		System.getProperties().remove(SimpleCacheFactory.CACHE_IMPL);
++		assertFalse(SimpleCacheFactory.isEnabled());
++		assertNull(SimpleCacheFactory.createSimpleCache());
++	}
++
++	public void testConcurrentFirstIsEnabledNeverSeesTransientTrue() throws Exception {
++		System.setProperty(SimpleCacheFactory.CACHE_ENABLED_PROPERTY, "true");
++		System.setProperty(SimpleCacheFactory.CACHE_IMPL, SimpleCache.IMPL_NAME);
++		System.getProperties().remove(SimpleCacheFactory.CACHE_DIR);
++
++		final int threads = 4;
++		final int trials = 2000;
++		final java.util.concurrent.CyclicBarrier barrier = new java.util.concurrent.CyclicBarrier(threads);
++		final java.util.concurrent.atomic.AtomicInteger sawTrue = new java.util.concurrent.atomic.AtomicInteger();
++		java.io.PrintStream oldErr = System.err;
++		System.setErr(new java.io.PrintStream(new java.io.ByteArrayOutputStream()));
++		try {
++		for (int i = 0; i < trials; i++) {
++			resetFactory();
++			Thread[] ts = new Thread[threads];
++			for (int j = 0; j < threads; j++) {
++				ts[j] = new Thread() {
++					public void run() {
++						try {
++							barrier.await();
++						} catch (Exception e) {
++							return;
++						}
++						if (SimpleCacheFactory.isEnabled()) {
++							sawTrue.incrementAndGet();
++						}
++					}
++				};
++				ts[j].start();
++			}
++			for (int j = 0; j < threads; j++) {
++				ts[j].join();
++			}
++		}
++		} finally {
++			System.setErr(oldErr);
++		}
++		assertEquals("isEnabled() must never be true without a directory", 0, sawTrue.get());
++	}
++}
+-- 
+2.56.1
+

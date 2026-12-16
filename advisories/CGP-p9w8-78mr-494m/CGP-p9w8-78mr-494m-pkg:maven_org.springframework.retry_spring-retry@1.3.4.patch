@@ -1,0 +1,1025 @@
+From 4c9e60384b4886dfb154b6157fb8ffe85cfef504 Mon Sep 17 00:00:00 2001
+From: Chainguard Remediation <noreply@chainguard.dev>
+Date: Tue, 8 Dec 2026 09:16:06 -0500
+Subject: [PATCH] Evict LRU retry contexts and keep circuit breaker state apart
+
+A stateful retry's default cache key is made of the method arguments, and
+MapRetryContextCache/SoftReferenceMapRetryContextCache refused every put once
+full. So unique arguments on one method made every stateful retry and circuit
+breaker in the application fail with TerminatedRetryException until restart.
+
+Both caches now evict the least recently used entry. Putting a key that is
+already present just replaces it. With eviction, another thread's put can
+remove a key between RetryTemplate's containsKey and get calls, so
+SoftReferenceMapRetryContextCache.get now returns null for a missing key, as
+MapRetryContextCache.get already does, and RetryTemplate treats it as an
+expired entry instead of failing with a NullPointerException. RetryTemplate
+keeps circuit breaker state (state.global) in a cache instance of its own, so a
+flood cannot evict or reset an open circuit. @EnableRetry circuit breakers use
+it, and a supplied RetryContextCache bean applies only to stateful @Retryable
+methods. Follows upstream gh-505 without adding public API.
+
+Cve-Finding: CGP-p9w8-78mr-494m
+---
+ ...tationAwareRetryOperationsInterceptor.java |   5 +-
+ .../retry/annotation/RetryConfiguration.java  |   2 +
+ .../retry/policy/MapRetryContextCache.java    |  37 ++-
+ .../SoftReferenceMapRetryContextCache.java    |  40 ++-
+ .../retry/support/RetryTemplate.java          |  27 +-
+ .../CustomRetryContextCacheTests.java         | 155 +++++++++
+ .../StatefulRetryCacheFloodTests.java         | 294 ++++++++++++++++++
+ .../policy/MapRetryContextCacheTests.java     |  14 +-
+ .../RetryContextCacheCapacityTests.java       | 138 ++++++++
+ ...oftReferenceMapRetryContextCacheTests.java |  14 +-
+ .../support/StatefulRecoveryRetryTests.java   |  15 +-
+ 11 files changed, 700 insertions(+), 41 deletions(-)
+ create mode 100644 src/test/java/org/springframework/retry/annotation/CustomRetryContextCacheTests.java
+ create mode 100644 src/test/java/org/springframework/retry/annotation/StatefulRetryCacheFloodTests.java
+ create mode 100644 src/test/java/org/springframework/retry/policy/RetryContextCacheCapacityTests.java
+
+diff --git a/src/main/java/org/springframework/retry/annotation/AnnotationAwareRetryOperationsInterceptor.java b/src/main/java/org/springframework/retry/annotation/AnnotationAwareRetryOperationsInterceptor.java
+index 25478f5..bae3e8f 100644
+--- a/src/main/java/org/springframework/retry/annotation/AnnotationAwareRetryOperationsInterceptor.java
++++ b/src/main/java/org/springframework/retry/annotation/AnnotationAwareRetryOperationsInterceptor.java
+@@ -233,7 +233,6 @@ public class AnnotationAwareRetryOperationsInterceptor implements IntroductionIn
+ 
+ 	private MethodInterceptor getStatefulInterceptor(Object target, Method method, Retryable retryable) {
+ 		RetryTemplate template = createTemplate(retryable.listeners());
+-		template.setRetryContextCache(this.retryContextCache);
+ 
+ 		CircuitBreaker circuit = AnnotatedElementUtils.findMergedAnnotation(method, CircuitBreaker.class);
+ 		if (circuit == null) {
+@@ -253,6 +252,10 @@ public class AnnotationAwareRetryOperationsInterceptor implements IntroductionIn
+ 			return RetryInterceptorBuilder.circuitBreaker().keyGenerator(new FixedKeyGenerator("circuit"))
+ 					.retryOperations(template).recoverer(getRecoverer(target, method)).label(label).build();
+ 		}
++		// The shared cache is for stateful retries only: circuit breakers (above) keep
++		// their state in the template's own cache, so that retries whose keys come from
++		// method arguments cannot evict it
++		template.setRetryContextCache(this.retryContextCache);
+ 		RetryPolicy policy = getRetryPolicy(retryable);
+ 		template.setRetryPolicy(policy);
+ 		template.setBackOffPolicy(getBackoffPolicy(retryable.backoff()));
+diff --git a/src/main/java/org/springframework/retry/annotation/RetryConfiguration.java b/src/main/java/org/springframework/retry/annotation/RetryConfiguration.java
+index cae4c3b..af1760a 100644
+--- a/src/main/java/org/springframework/retry/annotation/RetryConfiguration.java
++++ b/src/main/java/org/springframework/retry/annotation/RetryConfiguration.java
+@@ -58,6 +58,8 @@ import org.springframework.util.ReflectionUtils.MethodCallback;
+  * there is a unique bean elsewhere in the context of type {@link RetryContextCache},
+  * {@link MethodArgumentsKeyGenerator} or {@link NewMethodArgumentsIdentifier} it will be
+  * used by the corresponding retry interceptor (otherwise sensible defaults are adopted).
++ * A {@link RetryContextCache} bean applies to stateful {@code @Retryable} methods; the
++ * state of {@code @CircuitBreaker} methods is kept in a separate cache.
+  *
+  * @author Dave Syer
+  * @author Artem Bilan
+diff --git a/src/main/java/org/springframework/retry/policy/MapRetryContextCache.java b/src/main/java/org/springframework/retry/policy/MapRetryContextCache.java
+index aa9068a..e080d39 100644
+--- a/src/main/java/org/springframework/retry/policy/MapRetryContextCache.java
++++ b/src/main/java/org/springframework/retry/policy/MapRetryContextCache.java
+@@ -1,5 +1,5 @@
+ /*
+- * Copyright 2006-2007 the original author or authors.
++ * Copyright 2006-2026 the original author or authors.
+  *
+  * Licensed under the Apache License, Version 2.0 (the "License");
+  * you may not use this file except in compliance with the License.
+@@ -16,14 +16,19 @@
+ package org.springframework.retry.policy;
+ 
+ import java.util.Collections;
+-import java.util.HashMap;
++import java.util.LinkedHashMap;
+ import java.util.Map;
+ 
++import org.apache.commons.logging.Log;
++import org.apache.commons.logging.LogFactory;
++
+ import org.springframework.retry.RetryContext;
+ 
+ /**
+  * Map-based implementation of {@link RetryContextCache}. The map backing the cache of
+- * contexts is synchronized.
++ * contexts is synchronized. When the cache holds more than its capacity, the least
++ * recently used entry is evicted, so unbounded keys cannot make the cache refuse new
++ * ones.
+  *
+  * @author Dave Syer
+  */
+@@ -36,9 +41,23 @@ public class MapRetryContextCache implements RetryContextCache {
+ 	 */
+ 	public static final int DEFAULT_CAPACITY = 4096;
+ 
+-	private Map<Object, RetryContext> map = Collections.synchronizedMap(new HashMap<Object, RetryContext>());
++	private static final Log logger = LogFactory.getLog(MapRetryContextCache.class);
++
++	private final Map<Object, RetryContext> map = Collections
++			.synchronizedMap(new LinkedHashMap<Object, RetryContext>(16, 0.75f, true) {
++				@Override
++				protected boolean removeEldestEntry(Map.Entry<Object, RetryContext> eldest) {
++					boolean evict = size() > MapRetryContextCache.this.capacity;
++					if (evict && logger.isWarnEnabled()) {
++						logger.warn("Retry cache capacity limit breached, evicting the least recently used entry. "
++								+ "Do you need to re-consider the implementation of the key generator, "
++								+ "or the equals and hashCode of the items that failed?");
++					}
++					return evict;
++				}
++			});
+ 
+-	private int capacity;
++	private volatile int capacity;
+ 
+ 	/**
+ 	 * Create a {@link MapRetryContextCache} with default capacity.
+@@ -59,7 +78,8 @@ public class MapRetryContextCache implements RetryContextCache {
+ 	 * Public setter for the capacity. Prevents the cache from growing unboundedly if
+ 	 * items that fail are misidentified and two references to an identical item actually
+ 	 * do not have the same key. This can happen when users implement equals and hashCode
+-	 * based on mutable fields, for instance.
++	 * based on mutable fields, for instance. When the capacity is reached the least
++	 * recently used entry is evicted.
+ 	 * @param capacity the capacity to set
+ 	 */
+ 	public void setCapacity(int capacity) {
+@@ -75,11 +95,6 @@ public class MapRetryContextCache implements RetryContextCache {
+ 	}
+ 
+ 	public void put(Object key, RetryContext context) {
+-		if (map.size() >= capacity) {
+-			throw new RetryCacheCapacityExceededException("Retry cache capacity limit breached. "
+-					+ "Do you need to re-consider the implementation of the key generator, "
+-					+ "or the equals and hashCode of the items that failed?");
+-		}
+ 		map.put(key, context);
+ 	}
+ 
+diff --git a/src/main/java/org/springframework/retry/policy/SoftReferenceMapRetryContextCache.java b/src/main/java/org/springframework/retry/policy/SoftReferenceMapRetryContextCache.java
+index 08f9626..1ceb382 100644
+--- a/src/main/java/org/springframework/retry/policy/SoftReferenceMapRetryContextCache.java
++++ b/src/main/java/org/springframework/retry/policy/SoftReferenceMapRetryContextCache.java
+@@ -1,5 +1,5 @@
+ /*
+- * Copyright 2006-2007 the original author or authors.
++ * Copyright 2006-2026 the original author or authors.
+  *
+  * Licensed under the Apache License, Version 2.0 (the "License");
+  * you may not use this file except in compliance with the License.
+@@ -17,15 +17,19 @@ package org.springframework.retry.policy;
+ 
+ import java.lang.ref.SoftReference;
+ import java.util.Collections;
+-import java.util.HashMap;
++import java.util.LinkedHashMap;
+ import java.util.Map;
+ 
++import org.apache.commons.logging.Log;
++import org.apache.commons.logging.LogFactory;
++
+ import org.springframework.retry.RetryContext;
+ 
+ /**
+  * Map-based implementation of {@link RetryContextCache}. The map backing the cache of
+  * contexts is synchronized and its entries are soft-referenced, so may be garbage
+- * collected under pressure.
++ * collected under pressure. When the cache holds more than its capacity, the least
++ * recently used entry is evicted.
+  *
+  * @see MapRetryContextCache for non-soft referenced version
+  * @author Dave Syer
+@@ -39,10 +43,23 @@ public class SoftReferenceMapRetryContextCache implements RetryContextCache {
+ 	 */
+ 	public static final int DEFAULT_CAPACITY = 4096;
+ 
+-	private Map<Object, SoftReference<RetryContext>> map = Collections
+-			.synchronizedMap(new HashMap<Object, SoftReference<RetryContext>>());
++	private static final Log logger = LogFactory.getLog(SoftReferenceMapRetryContextCache.class);
++
++	private final Map<Object, SoftReference<RetryContext>> map = Collections
++			.synchronizedMap(new LinkedHashMap<Object, SoftReference<RetryContext>>(16, 0.75f, true) {
++				@Override
++				protected boolean removeEldestEntry(Map.Entry<Object, SoftReference<RetryContext>> eldest) {
++					boolean evict = size() > SoftReferenceMapRetryContextCache.this.capacity;
++					if (evict && logger.isWarnEnabled()) {
++						logger.warn("Retry cache capacity limit breached, evicting the least recently used entry. "
++								+ "Do you need to re-consider the implementation of the key generator, "
++								+ "or the equals and hashCode of the items that failed?");
++					}
++					return evict;
++				}
++			});
+ 
+-	private int capacity;
++	private volatile int capacity;
+ 
+ 	/**
+ 	 * Create a {@link SoftReferenceMapRetryContextCache} with default capacity.
+@@ -63,7 +80,8 @@ public class SoftReferenceMapRetryContextCache implements RetryContextCache {
+ 	 * Public setter for the capacity. Prevents the cache from growing unboundedly if
+ 	 * items that fail are misidentified and two references to an identical item actually
+ 	 * do not have the same key. This can happen when users implement equals and hashCode
+-	 * based on mutable fields, for instance.
++	 * based on mutable fields, for instance. When the capacity is reached the least
++	 * recently used entry is evicted.
+ 	 * @param capacity the capacity to set
+ 	 */
+ 	public void setCapacity(int capacity) {
+@@ -82,15 +100,11 @@ public class SoftReferenceMapRetryContextCache implements RetryContextCache {
+ 	}
+ 
+ 	public RetryContext get(Object key) {
+-		return map.get(key).get();
++		SoftReference<RetryContext> reference = map.get(key);
++		return (reference != null) ? reference.get() : null;
+ 	}
+ 
+ 	public void put(Object key, RetryContext context) {
+-		if (map.size() >= capacity) {
+-			throw new RetryCacheCapacityExceededException("Retry cache capacity limit breached. "
+-					+ "Do you need to re-consider the implementation of the key generator, "
+-					+ "or the equals and hashCode of the items that failed?");
+-		}
+ 		map.put(key, new SoftReference<RetryContext>(context));
+ 	}
+ 
+diff --git a/src/main/java/org/springframework/retry/support/RetryTemplate.java b/src/main/java/org/springframework/retry/support/RetryTemplate.java
+index 8bf4bf4..8bcb15f 100644
+--- a/src/main/java/org/springframework/retry/support/RetryTemplate.java
++++ b/src/main/java/org/springframework/retry/support/RetryTemplate.java
+@@ -94,6 +94,8 @@ public class RetryTemplate implements RetryOperations {
+ 
+ 	private RetryContextCache retryContextCache = new MapRetryContextCache();
+ 
++	private RetryContextCache circuitBreakerRetryContextCache = new MapRetryContextCache();
++
+ 	private boolean throwLastExceptionOnExhausted;
+ 
+ 	/**
+@@ -125,11 +127,15 @@ public class RetryTemplate implements RetryOperations {
+ 	}
+ 
+ 	/**
+-	 * Public setter for the {@link RetryContextCache}.
++	 * Public setter for the {@link RetryContextCache}. A cache set here is used for the
++	 * state of every stateful retry, including circuit breakers. By default circuit
++	 * breaker state is kept in a cache of its own, apart from the one used by other
++	 * stateful retries, so stateful retries with many distinct keys cannot evict it.
+ 	 * @param retryContextCache the {@link RetryContextCache} to set.
+ 	 */
+ 	public void setRetryContextCache(RetryContextCache retryContextCache) {
+ 		this.retryContextCache = retryContextCache;
++		this.circuitBreakerRetryContextCache = retryContextCache;
+ 	}
+ 
+ 	/**
+@@ -443,12 +449,12 @@ public class RetryTemplate implements RetryOperations {
+ 		if (state != null) {
+ 			Object key = state.getKey();
+ 			if (key != null) {
+-				if (context.getRetryCount() > 1 && !this.retryContextCache.containsKey(key)) {
++				if (context.getRetryCount() > 1 && !cacheFor(context).containsKey(key)) {
+ 					throw new RetryException("Inconsistent state for failed item key: cache key has changed. "
+ 							+ "Consider whether equals() or hashCode() for the key might be inconsistent, "
+ 							+ "or if you need to supply a better key");
+ 				}
+-				this.retryContextCache.put(key, context);
++				cacheFor(context).put(key, context);
+ 			}
+ 		}
+ 	}
+@@ -474,14 +480,15 @@ public class RetryTemplate implements RetryOperations {
+ 
+ 		// If there is no cache hit we can avoid the possible expense of the
+ 		// cache re-hydration.
+-		if (!this.retryContextCache.containsKey(key)) {
++		RetryContextCache cache = lookupCache(key);
++		if (!cache.containsKey(key)) {
+ 			// The cache is only used if there is a failure.
+ 			return doOpenInternal(retryPolicy, state);
+ 		}
+ 
+-		RetryContext context = this.retryContextCache.get(key);
++		RetryContext context = cache.get(key);
+ 		if (context == null) {
+-			if (this.retryContextCache.containsKey(key)) {
++			if (cache.containsKey(key)) {
+ 				throw new RetryException("Inconsistent state for failed item: no history found. "
+ 						+ "Consider whether equals() or hashCode() for the item might be inconsistent, "
+ 						+ "or if you need to supply a better ItemKeyGenerator");
+@@ -499,6 +506,14 @@ public class RetryTemplate implements RetryOperations {
+ 
+ 	}
+ 
++	private RetryContextCache cacheFor(RetryContext context) {
++		return context.hasAttribute(GLOBAL_STATE) ? this.circuitBreakerRetryContextCache : this.retryContextCache;
++	}
++
++	private RetryContextCache lookupCache(Object key) {
++		return this.retryContextCache.containsKey(key) ? this.retryContextCache : this.circuitBreakerRetryContextCache;
++	}
++
+ 	private RetryContext doOpenInternal(RetryPolicy retryPolicy, RetryState state) {
+ 		RetryContext context = retryPolicy.open(RetrySynchronizationManager.getContext());
+ 		if (state != null) {
+diff --git a/src/test/java/org/springframework/retry/annotation/CustomRetryContextCacheTests.java b/src/test/java/org/springframework/retry/annotation/CustomRetryContextCacheTests.java
+new file mode 100644
+index 0000000..fb5d73f
+--- /dev/null
++++ b/src/test/java/org/springframework/retry/annotation/CustomRetryContextCacheTests.java
+@@ -0,0 +1,155 @@
++/*
++ * Copyright 2006-2026 the original author or authors.
++ *
++ * Licensed under the Apache License, Version 2.0 (the "License");
++ * you may not use this file except in compliance with the License.
++ * You may obtain a copy of the License at
++ *
++ *      https://www.apache.org/licenses/LICENSE-2.0
++ *
++ * Unless required by applicable law or agreed to in writing, software
++ * distributed under the License is distributed on an "AS IS" BASIS,
++ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++ * See the License for the specific language governing permissions and
++ * limitations under the License.
++ */
++
++package org.springframework.retry.annotation;
++
++import java.util.ArrayList;
++import java.util.Collections;
++import java.util.HashSet;
++import java.util.List;
++import java.util.concurrent.atomic.AtomicInteger;
++
++import org.junit.Test;
++
++import org.springframework.context.annotation.AnnotationConfigApplicationContext;
++import org.springframework.context.annotation.Bean;
++import org.springframework.context.annotation.Configuration;
++import org.springframework.retry.RetryContext;
++import org.springframework.retry.policy.MapRetryContextCache;
++
++import static org.junit.Assert.assertEquals;
++import static org.junit.Assert.assertTrue;
++import static org.junit.Assert.fail;
++
++/**
++ * A retry context cache that an application supplies as a bean is used for its stateful
++ * retries. Circuit breaker state is kept apart from it, so that stateful retries cannot
++ * evict it.
++ */
++public class CustomRetryContextCacheTests {
++
++	static final AtomicInteger BREAKER_CALLS = new AtomicInteger();
++
++	@Test
++	public void uniqueCacheBeanIsUsedForStatefulRetries() {
++		BREAKER_CALLS.set(0);
++		AnnotationConfigApplicationContext context = new AnnotationConfigApplicationContext(
++				UniqueCacheConfiguration.class);
++		try {
++			RecordingCache cache = context.getBean(RecordingCache.class);
++			Services services = context.getBean(Services.class);
++			try {
++				services.retry("a");
++				fail("Expected IllegalStateException");
++			}
++			catch (IllegalStateException e) {
++				assertEquals("retry failed", e.getMessage());
++			}
++			assertEquals(1, new HashSet<Object>(cache.keys).size());
++			assertTrue(cache.keys.get(0).toString(), cache.keys.get(0).toString().contains("a"));
++		}
++		finally {
++			context.close();
++		}
++	}
++
++	@Test
++	public void floodOfDistinctArgumentsDoesNotResetCircuitWhenCacheIsSupplied() {
++		BREAKER_CALLS.set(0);
++		AnnotationConfigApplicationContext context = new AnnotationConfigApplicationContext(
++				UniqueCacheConfiguration.class);
++		try {
++			Services services = context.getBean(Services.class);
++			for (int i = 0; i < 3; i++) {
++				assertEquals("recovered", services.breaker());
++			}
++			assertEquals(3, BREAKER_CALLS.get());
++			// the circuit is now open: the target is not called
++			assertEquals("recovered", services.breaker());
++			assertEquals(3, BREAKER_CALLS.get());
++			// more distinct arguments than the supplied cache holds
++			for (int i = 0; i < 3 * RecordingCache.CAPACITY; i++) {
++				try {
++					services.retry("attacker-" + i);
++					fail("Expected IllegalStateException");
++				}
++				catch (IllegalStateException e) {
++					assertEquals("retry failed", e.getMessage());
++				}
++			}
++			assertEquals("recovered", services.breaker());
++			assertEquals("The flood must not have reset the circuit", 3, BREAKER_CALLS.get());
++		}
++		finally {
++			context.close();
++		}
++	}
++
++	public static class Services {
++
++		@Retryable(stateful = true, value = IllegalStateException.class, backoff = @Backoff(delay = 1))
++		public void retry(String id) {
++			throw new IllegalStateException("retry failed");
++		}
++
++		@CircuitBreaker(maxAttempts = 3, openTimeout = 60000, resetTimeout = 120000)
++		public String breaker() {
++			BREAKER_CALLS.incrementAndGet();
++			throw new IllegalStateException("breaker failed");
++		}
++
++		@Recover
++		public String recover(IllegalStateException e) {
++			return "recovered";
++		}
++
++	}
++
++	public static class RecordingCache extends MapRetryContextCache {
++
++		static final int CAPACITY = 10;
++
++		final List<Object> keys = Collections.synchronizedList(new ArrayList<Object>());
++
++		public RecordingCache() {
++			super(CAPACITY);
++		}
++
++		@Override
++		public void put(Object key, RetryContext context) {
++			this.keys.add(key);
++			super.put(key, context);
++		}
++
++	}
++
++	@Configuration
++	@EnableRetry
++	public static class UniqueCacheConfiguration {
++
++		@Bean
++		public Services services() {
++			return new Services();
++		}
++
++		@Bean
++		public RecordingCache cache() {
++			return new RecordingCache();
++		}
++
++	}
++
++}
+diff --git a/src/test/java/org/springframework/retry/annotation/StatefulRetryCacheFloodTests.java b/src/test/java/org/springframework/retry/annotation/StatefulRetryCacheFloodTests.java
+new file mode 100644
+index 0000000..9a643bd
+--- /dev/null
++++ b/src/test/java/org/springframework/retry/annotation/StatefulRetryCacheFloodTests.java
+@@ -0,0 +1,294 @@
++/*
++ * Copyright 2006-2026 the original author or authors.
++ *
++ * Licensed under the Apache License, Version 2.0 (the "License");
++ * you may not use this file except in compliance with the License.
++ * You may obtain a copy of the License at
++ *
++ *      https://www.apache.org/licenses/LICENSE-2.0
++ *
++ * Unless required by applicable law or agreed to in writing, software
++ * distributed under the License is distributed on an "AS IS" BASIS,
++ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++ * See the License for the specific language governing permissions and
++ * limitations under the License.
++ */
++
++package org.springframework.retry.annotation;
++
++import java.util.concurrent.atomic.AtomicInteger;
++
++import org.junit.After;
++import org.junit.Before;
++import org.junit.Test;
++
++import org.springframework.aop.framework.ProxyFactory;
++import org.springframework.context.annotation.AnnotationConfigApplicationContext;
++import org.springframework.context.annotation.Bean;
++import org.springframework.context.annotation.Configuration;
++import org.springframework.retry.RetryContext;
++import org.springframework.retry.interceptor.MethodInvocationRecoverer;
++import org.springframework.retry.interceptor.RetryInterceptorBuilder;
++import org.springframework.retry.policy.CircuitBreakerRetryPolicy;
++import org.springframework.retry.policy.SimpleRetryPolicy;
++import org.springframework.retry.backoff.NoBackOffPolicy;
++import org.springframework.retry.support.RetryTemplate;
++import org.springframework.retry.TerminatedRetryException;
++
++import static org.junit.Assert.assertEquals;
++import static org.junit.Assert.fail;
++
++/**
++ * Stateful retries and circuit breakers share what a caller passes in: the default retry
++ * state key is made of the method arguments. A caller presenting many distinct arguments
++ * must neither make the retry context cache refuse other keys nor evict the state of a
++ * circuit breaker.
++ */
++public class StatefulRetryCacheFloodTests {
++
++	private static final int FLOOD = 5000;
++
++	static final AtomicInteger OTHER_CALLS = new AtomicInteger();
++
++	static final AtomicInteger BREAKER_CALLS = new AtomicInteger();
++
++	static volatile Runnable during;
++
++	private AnnotationConfigApplicationContext context;
++
++	@Before
++	public void open() {
++		OTHER_CALLS.set(0);
++		BREAKER_CALLS.set(0);
++		during = null;
++		this.context = new AnnotationConfigApplicationContext(FloodConfiguration.class);
++	}
++
++	@After
++	public void close() {
++		this.context.close();
++	}
++
++	@Test
++	public void floodOfDistinctArgumentsDoesNotTerminateOtherStatefulRetries() {
++		final Flooded flooded = this.context.getBean(Flooded.class);
++		Other other = this.context.getBean(Other.class);
++		for (int i = 0; i < FLOOD; i++) {
++			try {
++				flooded.process("attacker-" + i);
++				fail("Expected IllegalStateException");
++			}
++			catch (IllegalStateException e) {
++				assertEquals("process failed", e.getMessage());
++			}
++		}
++		// Each legitimate caller still gets its own failure (and retry history), never
++		// a TerminatedRetryException about the cache
++		try {
++			other.process("legit");
++			fail("Expected IllegalStateException");
++		}
++		catch (IllegalStateException e) {
++			assertEquals("other failed", e.getMessage());
++		}
++		try {
++			other.process("legit");
++			fail("Expected IllegalStateException");
++		}
++		catch (IllegalStateException e) {
++			assertEquals("other failed", e.getMessage());
++		}
++		assertEquals(2, OTHER_CALLS.get());
++	}
++
++	@Test
++	public void floodOfDistinctArgumentsDoesNotTerminateCircuitBreaker() {
++		final Flooded flooded = this.context.getBean(Flooded.class);
++		Breaker breaker = this.context.getBean(Breaker.class);
++		flood(flooded);
++		// The breaker registers its failure and the caller is not refused by the cache
++		assertEquals("recovered", breaker.call());
++		assertEquals(1, BREAKER_CALLS.get());
++	}
++
++	@Test
++	public void floodOfDistinctArgumentsDoesNotResetOpenCircuit() {
++		final Flooded flooded = this.context.getBean(Flooded.class);
++		Breaker breaker = this.context.getBean(Breaker.class);
++		assertEquals("recovered", breaker.call());
++		assertEquals("recovered", breaker.call());
++		assertEquals(2, BREAKER_CALLS.get());
++		assertEquals("The circuit is open: the target is not called", "recovered", breaker.call());
++		assertEquals(2, BREAKER_CALLS.get());
++		flood(flooded);
++		assertEquals("recovered", breaker.call());
++		assertEquals("The flood must not have closed the circuit", 2, BREAKER_CALLS.get());
++	}
++
++	@Test
++	public void floodDuringCircuitBreakerCallDoesNotTerminateIt() {
++		final Flooded flooded = this.context.getBean(Flooded.class);
++		Breaker breaker = this.context.getBean(Breaker.class);
++		assertEquals("recovered", breaker.call());
++		during = new Runnable() {
++			@Override
++			public void run() {
++				flood(flooded);
++			}
++		};
++		// The breaker's second failure is registered while the cache is flooded
++		assertEquals("recovered", breaker.call());
++		during = null;
++		assertEquals("recovered", breaker.call());
++		assertEquals(2, BREAKER_CALLS.get());
++	}
++
++	private static void flood(Flooded flooded) {
++		for (int i = 0; i < FLOOD; i++) {
++			try {
++				flooded.process("attacker-" + i);
++				fail("Expected IllegalStateException");
++			}
++			catch (IllegalStateException e) {
++				assertEquals("process failed", e.getMessage());
++			}
++		}
++	}
++
++	@Test
++	public void defaultCacheForRetryTemplateBoundsDistinctKeys() throws Exception {
++		RetryTemplate template = new RetryTemplate();
++		final AtomicInteger calls = new AtomicInteger();
++		template.setBackOffPolicy(new NoBackOffPolicy());
++		for (int i = 0; i < FLOOD; i++) {
++			try {
++				template.execute(new org.springframework.retry.RetryCallback<Object, Exception>() {
++					@Override
++					public Object doWithRetry(RetryContext context) throws Exception {
++						calls.incrementAndGet();
++						throw new IllegalStateException("own failure");
++					}
++				}, new org.springframework.retry.support.DefaultRetryState("key-" + i));
++				fail("Expected IllegalStateException");
++			}
++			catch (TerminatedRetryException e) {
++				fail("The flood must not be refused: " + e);
++			}
++			catch (IllegalStateException e) {
++				assertEquals("own failure", e.getMessage());
++			}
++		}
++		assertEquals(FLOOD, calls.get());
++	}
++
++	@Test
++	public void circuitBreakerTemplateWithDistinctKeysDoesNotRefuseNewKeys() throws Exception {
++		RetryTemplate template = new RetryTemplate();
++		template.setRetryPolicy(new CircuitBreakerRetryPolicy(new SimpleRetryPolicy(3)));
++		template.setBackOffPolicy(new NoBackOffPolicy());
++		for (int i = 0; i < FLOOD; i++) {
++			failing(template, "key-" + i);
++		}
++		failing(template, "legit");
++	}
++
++	@Test
++	public void circuitBreakerInterceptorWithDefaultKeyDoesNotRefuseNewArguments() {
++		final AtomicInteger recovered = new AtomicInteger();
++		ProxyFactory factory = new ProxyFactory(new Flooded());
++		factory.addAdvice(RetryInterceptorBuilder.circuitBreaker()
++				.retryPolicy(new CircuitBreakerRetryPolicy(new SimpleRetryPolicy(3)))
++				.recoverer(new MethodInvocationRecoverer<Object>() {
++					@Override
++					public Object recover(Object[] args, Throwable cause) {
++						recovered.incrementAndGet();
++						return null;
++					}
++				}).build());
++		Flooded proxy = (Flooded) factory.getProxy();
++		for (int i = 0; i < FLOOD; i++) {
++			proxy.process("attacker-" + i);
++		}
++		// A new argument is still accepted (and recovered), not refused
++		proxy.process("legit");
++		assertEquals(FLOOD + 1, recovered.get());
++	}
++
++	private void failing(RetryTemplate template, String key) throws Exception {
++		try {
++			template.execute(new org.springframework.retry.RetryCallback<Object, Exception>() {
++				@Override
++				public Object doWithRetry(RetryContext context) throws Exception {
++					throw new IllegalStateException("own failure");
++				}
++			}, new org.springframework.retry.support.DefaultRetryState(key));
++			fail("Expected IllegalStateException");
++		}
++		catch (TerminatedRetryException e) {
++			fail("A new key must not be refused: " + e);
++		}
++		catch (IllegalStateException e) {
++			assertEquals("own failure", e.getMessage());
++		}
++	}
++
++	public static class Flooded {
++
++		@Retryable(stateful = true, value = IllegalStateException.class, backoff = @Backoff(delay = 1))
++		public void process(String id) {
++			throw new IllegalStateException("process failed");
++		}
++
++	}
++
++	public static class Other {
++
++		@Retryable(stateful = true, value = IllegalStateException.class, maxAttempts = 5, backoff = @Backoff(delay = 1))
++		public void process(String id) {
++			OTHER_CALLS.incrementAndGet();
++			throw new IllegalStateException("other failed");
++		}
++
++	}
++
++	public static class Breaker {
++
++		@CircuitBreaker(maxAttempts = 2, openTimeout = 60000, resetTimeout = 120000)
++		public String call() {
++			BREAKER_CALLS.incrementAndGet();
++			Runnable runnable = during;
++			if (runnable != null) {
++				runnable.run();
++			}
++			throw new IllegalStateException("breaker failed");
++		}
++
++		@Recover
++		public String recover(IllegalStateException e) {
++			return "recovered";
++		}
++
++	}
++
++	@Configuration
++	@EnableRetry
++	public static class FloodConfiguration {
++
++		@Bean
++		public Flooded flooded() {
++			return new Flooded();
++		}
++
++		@Bean
++		public Other other() {
++			return new Other();
++		}
++
++		@Bean
++		public Breaker breaker() {
++			return new Breaker();
++		}
++
++	}
++
++}
+diff --git a/src/test/java/org/springframework/retry/policy/MapRetryContextCacheTests.java b/src/test/java/org/springframework/retry/policy/MapRetryContextCacheTests.java
+index 8f9272b..4b36860 100644
+--- a/src/test/java/org/springframework/retry/policy/MapRetryContextCacheTests.java
++++ b/src/test/java/org/springframework/retry/policy/MapRetryContextCacheTests.java
+@@ -34,12 +34,20 @@ public class MapRetryContextCacheTests {
+ 		assertEquals(context, cache.get("foo"));
+ 	}
+ 
+-	@Test(expected = RetryCacheCapacityExceededException.class)
++	@Test
+ 	public void testPutOverLimit() {
+-		RetryContextSupport context = new RetryContextSupport(null);
+ 		cache.setCapacity(1);
++		RetryContextSupport context = new RetryContextSupport(null);
+ 		cache.put("foo", context);
+-		cache.put("foo", context);
++		// a key that is already present is not refused and keeps the size
++		RetryContextSupport updated = new RetryContextSupport(null);
++		cache.put("foo", updated);
++		assertEquals(updated, cache.get("foo"));
++		// a new key evicts the least recently used one instead of being refused
++		RetryContextSupport other = new RetryContextSupport(null);
++		cache.put("bar", other);
++		assertEquals(other, cache.get("bar"));
++		assertFalse(cache.containsKey("foo"));
+ 	}
+ 
+ 	@Test
+diff --git a/src/test/java/org/springframework/retry/policy/RetryContextCacheCapacityTests.java b/src/test/java/org/springframework/retry/policy/RetryContextCacheCapacityTests.java
+new file mode 100644
+index 0000000..df0249d
+--- /dev/null
++++ b/src/test/java/org/springframework/retry/policy/RetryContextCacheCapacityTests.java
+@@ -0,0 +1,138 @@
++/*
++ * Copyright 2006-2026 the original author or authors.
++ *
++ * Licensed under the Apache License, Version 2.0 (the "License");
++ * you may not use this file except in compliance with the License.
++ * You may obtain a copy of the License at
++ *
++ *      https://www.apache.org/licenses/LICENSE-2.0
++ *
++ * Unless required by applicable law or agreed to in writing, software
++ * distributed under the License is distributed on an "AS IS" BASIS,
++ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++ * See the License for the specific language governing permissions and
++ * limitations under the License.
++ */
++
++package org.springframework.retry.policy;
++
++import org.junit.Test;
++
++import org.springframework.retry.RetryCallback;
++import org.springframework.retry.RetryContext;
++import org.springframework.retry.context.RetryContextSupport;
++import org.springframework.retry.support.DefaultRetryState;
++import org.springframework.retry.support.RetryTemplate;
++
++import static org.junit.Assert.assertEquals;
++import static org.junit.Assert.assertFalse;
++import static org.junit.Assert.assertNull;
++import static org.junit.Assert.assertSame;
++import static org.junit.Assert.assertTrue;
++import static org.junit.Assert.fail;
++
++/**
++ * Keys of a shared retry context cache come from method arguments, so a caller who
++ * presents many distinct keys must not make the cache refuse everybody else.
++ */
++public class RetryContextCacheCapacityTests {
++
++	private static final int CAPACITY = 5;
++
++	@Test
++	public void testMapCacheEvictsLeastRecentlyUsedAtCapacity() {
++		assertEvictsLeastRecentlyUsed(new MapRetryContextCache(CAPACITY));
++	}
++
++	@Test
++	public void testSoftReferenceCacheEvictsLeastRecentlyUsedAtCapacity() {
++		assertEvictsLeastRecentlyUsed(new SoftReferenceMapRetryContextCache(CAPACITY));
++	}
++
++	@Test
++	public void testMapCacheRejectsNothingUnderFlood() {
++		assertStaysBounded(new MapRetryContextCache(CAPACITY));
++	}
++
++	@Test
++	public void testSoftReferenceCacheRejectsNothingUnderFlood() {
++		assertStaysBounded(new SoftReferenceMapRetryContextCache(CAPACITY));
++	}
++
++	@Test
++	public void testSharedCacheStillRegistersOtherKeysAfterFlood() throws Throwable {
++		MapRetryContextCache cache = new MapRetryContextCache(CAPACITY);
++		RetryTemplate template = new RetryTemplate();
++		template.setRetryPolicy(new SimpleRetryPolicy(1));
++		template.setRetryContextCache(cache);
++		RetryCallback<Object, Exception> callback = new RetryCallback<Object, Exception>() {
++			@Override
++			public Object doWithRetry(RetryContext context) throws Exception {
++				throw new IllegalStateException("own failure");
++			}
++		};
++		for (int i = 0; i < CAPACITY; i++) {
++			try {
++				template.execute(callback, new DefaultRetryState("flood-" + i));
++				fail("Expected IllegalStateException");
++			}
++			catch (IllegalStateException e) {
++				assertEquals("own failure", e.getMessage());
++			}
++		}
++		// A different key still registers its failure, and the caller sees its own
++		// exception, not a TerminatedRetryException about the cache
++		try {
++			template.execute(callback, new DefaultRetryState("other"));
++			fail("Expected IllegalStateException");
++		}
++		catch (IllegalStateException e) {
++			assertEquals("own failure", e.getMessage());
++		}
++		assertTrue(cache.containsKey("other"));
++	}
++
++	private void assertEvictsLeastRecentlyUsed(RetryContextCache cache) {
++		RetryContextSupport[] contexts = new RetryContextSupport[CAPACITY];
++		for (int i = 0; i < CAPACITY; i++) {
++			contexts[i] = new RetryContextSupport(null);
++			cache.put("key" + i, contexts[i]);
++		}
++		// Re-putting a present key neither fails nor evicts anything, and replaces the
++		// value
++		RetryContextSupport updated = new RetryContextSupport(null);
++		cache.put("key0", updated);
++		for (int i = 0; i < CAPACITY; i++) {
++			assertTrue("key" + i, cache.containsKey("key" + i));
++		}
++		assertSame(updated, cache.get("key0"));
++		// key0 is now the most recently used, so key1 is the least recently used
++		RetryContextSupport added = new RetryContextSupport(null);
++		cache.put("new", added);
++		assertFalse(cache.containsKey("key1"));
++		assertNull(cache.get("key1"));
++		assertSame(added, cache.get("new"));
++		assertSame(updated, cache.get("key0"));
++		for (int i = 2; i < CAPACITY; i++) {
++			assertSame(contexts[i], cache.get("key" + i));
++		}
++	}
++
++	private void assertStaysBounded(RetryContextCache cache) {
++		for (int i = 0; i < CAPACITY * 10; i++) {
++			RetryContextSupport context = new RetryContextSupport(null);
++			cache.put("flood-" + i, context);
++			assertSame(context, cache.get("flood-" + i));
++		}
++		int present = 0;
++		for (int i = 0; i < CAPACITY * 10; i++) {
++			if (cache.containsKey("flood-" + i)) {
++				present++;
++			}
++		}
++		assertEquals(CAPACITY, present);
++		assertFalse(cache.containsKey("flood-0"));
++		assertTrue(cache.containsKey("flood-" + (CAPACITY * 10 - 1)));
++	}
++
++}
+diff --git a/src/test/java/org/springframework/retry/policy/SoftReferenceMapRetryContextCacheTests.java b/src/test/java/org/springframework/retry/policy/SoftReferenceMapRetryContextCacheTests.java
+index 242622f..9983cfc 100644
+--- a/src/test/java/org/springframework/retry/policy/SoftReferenceMapRetryContextCacheTests.java
++++ b/src/test/java/org/springframework/retry/policy/SoftReferenceMapRetryContextCacheTests.java
+@@ -34,12 +34,20 @@ public class SoftReferenceMapRetryContextCacheTests {
+ 		assertEquals(context, cache.get("foo"));
+ 	}
+ 
+-	@Test(expected = RetryCacheCapacityExceededException.class)
++	@Test
+ 	public void testPutOverLimit() {
+-		RetryContextSupport context = new RetryContextSupport(null);
+ 		cache.setCapacity(1);
++		RetryContextSupport context = new RetryContextSupport(null);
+ 		cache.put("foo", context);
+-		cache.put("foo", context);
++		// a key that is already present is not refused and keeps the size
++		RetryContextSupport updated = new RetryContextSupport(null);
++		cache.put("foo", updated);
++		assertEquals(updated, cache.get("foo"));
++		// a new key evicts the least recently used one instead of being refused
++		RetryContextSupport other = new RetryContextSupport(null);
++		cache.put("bar", other);
++		assertEquals(other, cache.get("bar"));
++		assertFalse(cache.containsKey("foo"));
+ 	}
+ 
+ 	@Test
+diff --git a/src/test/java/org/springframework/retry/support/StatefulRecoveryRetryTests.java b/src/test/java/org/springframework/retry/support/StatefulRecoveryRetryTests.java
+index 77f7e57..5253c50 100644
+--- a/src/test/java/org/springframework/retry/support/StatefulRecoveryRetryTests.java
++++ b/src/test/java/org/springframework/retry/support/StatefulRecoveryRetryTests.java
+@@ -231,7 +231,8 @@ public class StatefulRecoveryRetryTests {
+ 	public void testCacheCapacity() throws Throwable {
+ 
+ 		this.retryTemplate.setRetryPolicy(new SimpleRetryPolicy(1));
+-		this.retryTemplate.setRetryContextCache(new MapRetryContextCache(1));
++		MapRetryContextCache cache = new MapRetryContextCache(1);
++		this.retryTemplate.setRetryContextCache(cache);
+ 
+ 		RetryCallback<Object, Exception> callback = new RetryCallback<Object, Exception>() {
+ 			@Override
+@@ -249,14 +250,20 @@ public class StatefulRecoveryRetryTests {
+ 			assertEquals("Barf!", e.getMessage());
+ 		}
+ 
++		// a new key at capacity evicts the least recently used one; the caller gets
++		// its own exception, not a refusal from the cache
+ 		try {
+ 			this.retryTemplate.execute(callback, new DefaultRetryState("bar"));
+-			fail("Expected RetryException");
++			fail("Expected RuntimeException");
+ 		}
+ 		catch (RetryException e) {
+-			String message = e.getMessage();
+-			assertTrue("Message does not contain 'capacity': " + message, message.indexOf("capacity") >= 0);
++			fail("Cache refused a new key: " + e.getMessage());
++		}
++		catch (RuntimeException e) {
++			assertEquals("Barf!", e.getMessage());
+ 		}
++		assertTrue(cache.containsKey("bar"));
++		assertFalse(cache.containsKey("foo"));
+ 	}
+ 
+ 	@Test
+-- 
+2.56.1
+

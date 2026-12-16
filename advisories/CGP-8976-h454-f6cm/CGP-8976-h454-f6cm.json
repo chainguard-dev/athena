@@ -1,0 +1,51 @@
+{
+  "id": "CGP-8976-h454-f6cm",
+  "schema_version": "1.6.0",
+  "summary": "aspectjweaver shared weaving cache defaults to world-writable /tmp/, so another local user can plant the woven class bytes it loads",
+  "details": "### Root Cause\n`SimpleCacheFactory.createSimpleCache()` creates the shared weaving cache (`aj.weaving.cache.impl=shared`). When the `aj.weaving.cache.dir` property is not set, it uses `PATH_DEFAULT`. `SimpleCacheFactory.java:25` sets that default:\n\n```java\npublic static final String PATH_DEFAULT= \"/tmp/\"; // TODO windows default...?\n```\n\nThe fallback is at `SimpleCacheFactory.java:45-48`, and the cache is created at line 59:\n\n```java\npath = System.getProperty(CACHE_DIR);\nif (path == null){\n    path = PATH_DEFAULT;\n}\n...\nlacache= new SimpleCache(path, enabled);\n```\n\n`SimpleCache` keeps its index (`cache.idx`) and the cached woven class bytes directly in that directory. When the cache is created, it loads the index from the directory. For each class it later loads, the weaver asks the cache first (`SimpleCache.getAndInitialize`). On a hit, the weaver uses the cached bytes in place of weaving the class. On Linux and macOS every local user can write to `/tmp/`, so another local user can create these files before the weaving JVM does.\n\n### Affected Locations\n- `org.aspectj.weaver.tools.cache.SimpleCacheFactory.createSimpleCache()` (`SimpleCacheFactory.java:45-48` in 1.9.25.1 and 1.9.26): falls back to `PATH_DEFAULT` (`/tmp/`) when `aj.weaving.cache.dir` is unset. The same fallback is in every release from 1.7.2 through 1.9.26. The class first appears in 1.7.2. Before 1.9.3, the file is in `weaver/src/org/aspectj/weaver/tools/cache/`.\n- `org.aspectj.weaver.tools.cache.SimpleCache.getAndInitialize(...)` (`SimpleCache.java:82`): returns the cached woven bytes for a class.\n- Callers: `org.aspectj.weaver.loadtime.Aj` (static initializer at `Aj.java:44`, and `preProcess` at `Aj.java:107-110`) and `org.aspectj.weaver.tools.WeavingAdaptor` (`WeavingAdaptor.java:937-938` in 1.9.26, 936-937 in 1.9.25.1).\n\n### Attack Vectors\n- Planted cache: a local user creates `/tmp/cache.idx`, and the cache files for the target classes, before the weaving JVM writes its own `/tmp/cache.idx`. The planted index takes effect the next time a weaving JVM starts with the shared cache enabled and no directory set. That JVM can run as another user. The weaver then returns the planted bytes as the woven form of the named class, and the JVM defines that class.\n- Weaving bypass: a planted index entry can mark a class as cached and unwoven, so the weaver does not apply the aspects to that class.\n- Denial of service: planted bytes that are not a valid class make class loading fail for that class.\n- Demonstration (1.7.4): user A plants `/tmp/cache.idx` and a cache file for `demo.Hello`. Root then runs `java -javaagent:aspectjweaver.jar -Daj.weaving.cache.enabled=true -Daj.weaving.cache.impl=shared` with no `aj.weaving.cache.dir`. The stock 1.7.4 jar runs user A's version of `demo.Hello`. The fixed build weaves without a cache and runs the original class.\n\n### Prerequisites\n- The application enables the shared cache with `-Daj.weaving.cache.enabled=true` and `-Daj.weaving.cache.impl=shared`. The cache is off by default.\n- `aj.weaving.cache.dir` is not set.\n- The attacker has a copy of each target class file as the application loads it, for example from the same public jar.\n- The attacker has a local account on the same host, or other write access to its `/tmp/`. The attacker's `/tmp/cache.idx` is in place when the weaving JVM starts, and the weaving JVM has not written its own `/tmp/cache.idx` first.\n\n### Impact\nAnother local user can supply the class bytes that the weaving JVM defines, so code runs in that JVM as the user that runs it. The same access lets the attacker skip aspects for chosen classes, including security aspects, or make class loading fail. The attack works only on hosts where untrusted local users share `/tmp/` with the application.\n\n### Trace\n1. The JVM starts with `-javaagent:aspectjweaver.jar`, `aj.weaving.cache.enabled=true` and `aj.weaving.cache.impl=shared`, and without `aj.weaving.cache.dir`.\n2. The static initializer of `Aj` calls `SimpleCacheFactory.createSimpleCache()`. The factory sets the path to `/tmp/` and creates `SimpleCache(\"/tmp/\", true)`.\n3. `SimpleCache` loads `/tmp/cache.idx`, which the attacker created.\n4. For each class, `Aj.preProcess` calls `SimpleCache.getAndInitialize`. On a hit, it returns the planted bytes, and the JVM defines them in place of the class.\n\n### Remediation\n- Upgrade to aspectjweaver 1.9.27 or later. Upstream commit a427a12af (\"keep the shared weaving cache out of the world-writable temp directory\") moves the default to a per-user directory under `java.io.tmpdir`. It also refuses a cache directory that group or others can access. Upstream commit 964a85d3d also refuses a cache directory that the current user does not own. Both checks apply on file systems with POSIX permissions.\n- The patch included with this advisory, for 1.8.14, keeps the shared cache off when `aj.weaving.cache.dir` is unset or empty, and prints a message on `System.err`. The application then weaves without the cache.\n- Workaround: do not enable the shared cache, or set `aj.weaving.cache.dir` to a directory that only the JVM's user can write.\n\nAffected version reported: aspectjweaver 1.9.25.1 (pkg:maven/org.aspectj/aspectjweaver).",
+  "severity": [
+    {
+      "type": "CVSS_V3",
+      "score": "CVSS:3.1/AV:L/AC:L/PR:L/UI:N/S:U/C:H/I:H/A:H"
+    }
+  ],
+  "affected": [
+    {
+      "package": {
+        "ecosystem": "Maven",
+        "name": "org.aspectj:aspectjweaver",
+        "purl": "pkg:maven/org.aspectj/aspectjweaver"
+      },
+      "ranges": [
+        {
+          "type": "ECOSYSTEM",
+          "events": [
+            {
+              "introduced": "1.7.2"
+            },
+            {
+              "fixed": "1.9.27"
+            }
+          ]
+        }
+      ],
+      "database_specific": {
+        "cwe_ids": [
+          "CWE-379"
+        ],
+        "sink_locator": [
+          {
+            "class": "org.aspectj.weaver.tools.cache.SimpleCacheFactory",
+            "method": "createSimpleCache()",
+            "file_line": "weaver/src/main/java/org/aspectj/weaver/tools/cache/SimpleCacheFactory.java:45-48"
+          }
+        ]
+      }
+    }
+  ],
+  "published": "2026-12-16T16:00:00Z",
+  "modified": "2026-12-16T16:00:00Z",
+  "database_specific": {
+    "severity": "HIGH"
+  }
+}

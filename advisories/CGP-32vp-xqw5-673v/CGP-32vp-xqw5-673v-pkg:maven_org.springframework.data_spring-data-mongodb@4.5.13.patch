@@ -1,0 +1,167 @@
+From eb92729cfb119c37201deec48550da04fef3385f Mon Sep 17 00:00:00 2001
+From: Chainguard Remediation <noreply@chainguard.dev>
+Date: Mon, 7 Dec 2026 16:48:06 -0500
+Subject: [PATCH] Keep existing $or restrictive when building keyset scroll
+ queries
+
+The keyset continuation alternatives were appended to the query's own
+top-level $or, which widened the filter to "original OR continuation".
+A restriction expressed as a top-level $or (for example tenant or owner
+scoping) therefore stopped applying on non-initial forward and backward
+scroll requests, and a client-supplied scroll position could return
+documents outside that restriction.
+
+When the query already has a top-level $or, combine it with the keyset
+criteria using $and (keeping any existing $and clauses) instead of
+merging both into one $or. Queries without a top-level $or produce the
+same filter as before.
+
+Cve-Finding: CGP-32vp-xqw5-673v
+---
+ .../data/mongodb/core/ScrollUtils.java        | 28 ++++++--
+ .../mongodb/core/ScrollUtilsUnitTests.java    | 70 +++++++++++++++++++
+ 2 files changed, 94 insertions(+), 4 deletions(-)
+
+diff --git a/spring-data-mongodb/src/main/java/org/springframework/data/mongodb/core/ScrollUtils.java b/spring-data-mongodb/src/main/java/org/springframework/data/mongodb/core/ScrollUtils.java
+index 50609c50d..d7cf930d0 100644
+--- a/spring-data-mongodb/src/main/java/org/springframework/data/mongodb/core/ScrollUtils.java
++++ b/spring-data-mongodb/src/main/java/org/springframework/data/mongodb/core/ScrollUtils.java
+@@ -153,20 +153,40 @@ class ScrollUtils {
+ 				throw new IllegalStateException("KeysetScrollPosition does not contain all keyset values");
+ 			}
+ 
+-			List<Document> or = getKeysetCriteria(queryObject, sortObject, sortKeys, keysetValues);
++			List<Document> or = getKeysetCriteria(sortObject, sortKeys, keysetValues);
+ 			if (or.isEmpty()) {
+ 				return queryObject;
+ 			}
+ 
+ 			Document filterQuery = new Document(queryObject);
+-			filterQuery.put("$or", or);
++
++			if (!queryObject.containsKey("$or")) {
++				filterQuery.put("$or", or);
++				return filterQuery;
++			}
++
++			// an existing $or keeps restricting the result, so it is combined with the keyset criteria using $and
++			// instead of having the keyset alternatives appended to it
++			List<Object> and = new ArrayList<>();
++			Object existingAnd = queryObject.get("$and");
++			if (existingAnd instanceof Iterable<?> iterable) {
++				iterable.forEach(and::add);
++			} else if (existingAnd != null) {
++				and.add(existingAnd);
++			}
++
++			and.add(new Document("$or", queryObject.get("$or")));
++			and.add(new Document("$or", or));
++
++			filterQuery.remove("$or");
++			filterQuery.put("$and", and);
+ 			return filterQuery;
+ 		}
+ 
+-		private List<Document> getKeysetCriteria(Document queryObject, Document sortObject, List<String> sortKeys,
++		private List<Document> getKeysetCriteria(Document sortObject, List<String> sortKeys,
+ 				Map<String, Object> keysetValues) {
+ 
+-			List<Document> or = new ArrayList<>((List<Document>) queryObject.getOrDefault("$or", Collections.emptyList()));
++			List<Document> or = new ArrayList<>();
+ 
+ 			// build matrix query for keyset paging that contains sort^2 queries
+ 			// reflecting a query that follows sort order semantics starting from the last returned keyset
+diff --git a/spring-data-mongodb/src/test/java/org/springframework/data/mongodb/core/ScrollUtilsUnitTests.java b/spring-data-mongodb/src/test/java/org/springframework/data/mongodb/core/ScrollUtilsUnitTests.java
+index 1b6ad03cf..7f7e0e70b 100644
+--- a/spring-data-mongodb/src/test/java/org/springframework/data/mongodb/core/ScrollUtilsUnitTests.java
++++ b/spring-data-mongodb/src/test/java/org/springframework/data/mongodb/core/ScrollUtilsUnitTests.java
+@@ -22,11 +22,14 @@ import java.util.ArrayList;
+ import java.util.List;
+ import java.util.Map;
+ 
++import org.bson.Document;
+ import org.junit.jupiter.api.Test;
+ import org.springframework.data.domain.KeysetScrollPosition;
+ import org.springframework.data.domain.ScrollPosition;
++import org.springframework.data.domain.Sort;
+ import org.springframework.data.domain.Window;
+ import org.springframework.data.mongodb.core.EntityOperations.Entity;
++import org.springframework.data.mongodb.core.query.Criteria;
+ import org.springframework.data.mongodb.core.query.Query;
+ 
+ /**
+@@ -53,4 +56,71 @@ class ScrollUtilsUnitTests {
+ 		assertThat(window.positionAt(0)).isInstanceOf(KeysetScrollPosition.class);
+ 		assertThat(((KeysetScrollPosition) window.positionAt(0)).scrollsBackward()).isTrue();
+ 	}
++
++	@Test // keyset continuation must not widen an existing $or
++	void keysetQueryKeepsExistingOrRestrictive() {
++
++		Query query = new Query(new Criteria().orOperator(Criteria.where("tenant").is("a"), Criteria.where("owner").is("me")));
++		query.with(ScrollPosition.forward(Map.of("_id", 10)));
++
++		Document filter = ScrollUtils.createKeysetPaginationQuery(query, "_id").query();
++
++		assertThat(filter.get("$or")).isNull();
++		assertThat(filter.get("$and")).isEqualTo(List.of(
++				new Document("$or", List.of(new Document("tenant", "a"), new Document("owner", "me"))),
++				new Document("$or", List.of(new Document("_id", new Document("$gt", 10))))));
++	}
++
++	@Test // keyset continuation must not widen an existing $or when scrolling backward
++	void backwardKeysetQueryKeepsExistingOrRestrictive() {
++
++		Query query = new Query(new Criteria().orOperator(Criteria.where("tenant").is("a")));
++		query.with(ScrollPosition.backward(Map.of("_id", 10)));
++
++		Document filter = ScrollUtils.createKeysetPaginationQuery(query, "_id").query();
++
++		assertThat(filter.get("$or")).isNull();
++		assertThat(filter.get("$and")).isEqualTo(List.of(new Document("$or", List.of(new Document("tenant", "a"))),
++				new Document("$or", List.of(new Document("_id", new Document("$lt", 10))))));
++	}
++
++	@Test // existing $and is retained next to an existing $or
++	void keysetQueryKeepsExistingAnd() {
++
++		Query query = new Query(new Criteria().andOperator(Criteria.where("x").is(1))
++				.orOperator(Criteria.where("tenant").is("a"), Criteria.where("owner").is("me")));
++		query.with(ScrollPosition.forward(Map.of("_id", 10)));
++
++		Document filter = ScrollUtils.createKeysetPaginationQuery(query, "_id").query();
++
++		assertThat(filter.get("$or")).isNull();
++		List<?> and = (List<?>) filter.get("$and");
++		assertThat(and.size()).isEqualTo(3);
++		assertThat(and.get(0)).isEqualTo(new Document("x", 1));
++	}
++
++	@Test // queries without $or keep the plain keyset $or
++	void keysetQueryWithoutOrIsUnchanged() {
++
++		Query query = new Query(Criteria.where("tenant").is("a"));
++		query.with(ScrollPosition.forward(Map.of("_id", 10)));
++
++		Document filter = ScrollUtils.createKeysetPaginationQuery(query, "_id").query();
++
++		assertThat(filter).isEqualTo(new Document("tenant", "a").append("$or",
++				List.of(new Document("_id", new Document("$gt", 10)))));
++	}
++
++	@Test // keyset query over multiple sort keys without $or keeps all alternatives
++	void keysetQueryWithCompoundSortIsUnchanged() {
++
++		Query query = new Query();
++		query.with(Sort.by("a"));
++		query.with(ScrollPosition.forward(Map.of("a", 1, "_id", 10)));
++
++		Document filter = ScrollUtils.createKeysetPaginationQuery(query, "_id").query();
++
++		assertThat(filter).isEqualTo(new Document("$or", List.of(new Document("a", new Document("$gt", 1)),
++				new Document("a", 1).append("_id", new Document("$gt", 10)))));
++	}
+ }
+-- 
+2.56.1
+

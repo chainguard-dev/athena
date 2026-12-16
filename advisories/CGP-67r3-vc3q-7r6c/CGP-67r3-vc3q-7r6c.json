@@ -1,0 +1,51 @@
+{
+  "id": "CGP-67r3-vc3q-7r6c",
+  "schema_version": "1.6.0",
+  "summary": "RCE via unsafe class loading and static initialization in ReflectDatumReader.readBytes",
+  "details": "### Root Cause\n`readBytes()` calls `ReflectData.getClassProp()` on reader-schema `java-class` for BYTES fields, which loads the class with initialization enabled, executing its static initializer. The class is only used for an `isArray()` check, but the static initializer is still executed.\n\n### Attack Vectors and Impact\nAn attacker can craft a schema with a `java-class` property on a BYTES field pointing to a class with a dangerous static initializer. When parsed, the class is loaded and initialized, executing the static initializer.\n\n### Remediation\nIn `ReflectData.getClassProp()`, load the class with `Class.forName(name, false, cl)` (no initialization), so that resolving a `java-class` property does not run the class’s static initializer.",
+  "severity": [
+    {
+      "type": "CVSS_V3",
+      "score": "CVSS:3.1/AV:N/AC:H/PR:N/UI:N/S:U/C:H/I:H/A:H"
+    }
+  ],
+  "affected": [
+    {
+      "package": {
+        "ecosystem": "Maven",
+        "name": "org.apache.avro:avro",
+        "purl": "pkg:maven/org.apache.avro/avro"
+      },
+      "ranges": [
+        {
+          "type": "ECOSYSTEM",
+          "events": [
+            {
+              "introduced": "1.7.0"
+            },
+            {
+              "fixed": "1.12.2"
+            }
+          ]
+        }
+      ],
+      "database_specific": {
+        "cwe_ids": [
+          "CWE-470"
+        ],
+        "sink_locator": [
+          {
+            "class": "org.apache.avro.reflect.ReflectDatumReader",
+            "method": "readBytes(Object, Schema, Decoder)",
+            "file_line": "lang/java/avro/src/main/java/org/apache/avro/reflect/ReflectDatumReader.java:248"
+          }
+        ]
+      }
+    }
+  ],
+  "published": "2026-12-16T16:00:00Z",
+  "modified": "2026-12-16T16:00:00Z",
+  "database_specific": {
+    "severity": "HIGH"
+  }
+}

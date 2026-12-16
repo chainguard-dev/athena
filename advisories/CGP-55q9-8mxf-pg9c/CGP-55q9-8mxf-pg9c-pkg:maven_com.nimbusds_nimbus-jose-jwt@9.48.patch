@@ -1,0 +1,541 @@
+From d0ea1f35e327fd37a271cb804827d660636772ea Mon Sep 17 00:00:00 2001
+From: Chainguard Remediation <noreply@chainguard.dev>
+Date: Tue, 8 Dec 2026 14:33:07 -0500
+Subject: [PATCH] Bound compressed cipher text length in JWEObjectJSON.decrypt
+
+JWEObjectJSON.decrypt(JWEDecrypter) did not apply the maximum compressed
+cipher text length that JWEObject.decrypt enforces for the compact
+serialization. An attacker could send a flattened or general JSON JWE
+with a highly compressed cipher text and exhaust the heap during
+unbounded DEFLATE decompression.
+
+The limit now applies before decrypting when a zip parameter is present
+in the protected header, the shared unprotected header or any recipient
+header. A recipient header is not covered by the authentication tag,
+but MultiDecrypter joins it with the protected header before
+decompressing, so a zip there must be bounded too. MultiDecrypter also
+reads the recipients from an encrypted key that holds a
+{"recipients":[...]} JSON object, so a zip in those recipient headers
+is checked the same way.
+
+Cve-Finding: CGP-55q9-8mxf-pg9c
+---
+ .../java/com/nimbusds/jose/JWEObjectJSON.java |  85 ++++++
+ ...JWEObjectJSONCompressedCipherTextTest.java | 257 ++++++++++++++++++
+ .../JWEObjectJSONNestedRecipientZipTest.java  | 137 ++++++++++
+ 3 files changed, 479 insertions(+)
+ create mode 100644 src/test/java/com/nimbusds/jose/JWEObjectJSONCompressedCipherTextTest.java
+ create mode 100644 src/test/java/com/nimbusds/jose/JWEObjectJSONNestedRecipientZipTest.java
+
+diff --git a/src/main/java/com/nimbusds/jose/JWEObjectJSON.java b/src/main/java/com/nimbusds/jose/JWEObjectJSON.java
+index 687c555f..21829c29 100644
+--- a/src/main/java/com/nimbusds/jose/JWEObjectJSON.java
++++ b/src/main/java/com/nimbusds/jose/JWEObjectJSON.java
+@@ -552,6 +552,26 @@ public class JWEObjectJSON extends JOSEObjectJSON {
+ 
+ 		ensureEncryptedState();
+ 
++		// Bound the cipher text before decompression, as JWEObject does.
++		// Only the protected header is covered by the authentication
++		// tag. The multi-recipient decrypter joins the recipient's
++		// unprotected header with the protected header before
++		// decompressing, so a "zip" there must be checked too. It also
++		// reads the recipients from an encrypted key that holds a
++		// {"recipients":[...]} JSON object, so a "zip" in those
++		// headers is checked the same way. The shared unprotected
++		// header is not passed to the decrypter, but a "zip" there is
++		// rejected the same way.
++		if (isCompressionDeclared() &&
++		    getCipherText().toString().length() > JWEObject.MAX_COMPRESSED_CIPHER_TEXT_LENGTH) {
++
++			throw new JOSEException(
++				"The JWE compressed cipher text exceeds the " +
++				"maximum allowed length of " +
++				JWEObject.MAX_COMPRESSED_CIPHER_TEXT_LENGTH +
++				" characters");
++		}
++
+ 		try {
+ 			setPayload(new Payload(decrypter.decrypt(getHeader(),
+ 					       getEncryptedKey(),
+@@ -571,6 +591,71 @@ public class JWEObjectJSON extends JOSEObjectJSON {
+ 	}
+ 
+ 
++	/**
++	 * Returns {@code true} if a compression algorithm ({@code zip}) is
++	 * declared in the protected header, the shared unprotected header,
++	 * any recipient unprotected header, or any recipient header inside an
++	 * encrypted key that holds a {@code {"recipients":[...]}} JSON object.
++	 */
++	private boolean isCompressionDeclared() {
++
++		if (getHeader().getCompressionAlgorithm() != null) {
++			return true;
++		}
++		if (declaresCompression(unprotectedHeader)) {
++			return true;
++		}
++		for (Recipient recipient: recipients) {
++			if (declaresCompression(recipient.getUnprotectedHeader()) ||
++			    nestedRecipientDeclaresCompression(recipient.getEncryptedKey())) {
++				return true;
++			}
++		}
++		return false;
++	}
++
++
++	private static boolean declaresCompression(final UnprotectedHeader header) {
++
++		return header != null &&
++		       header.getParam(HeaderParameterNames.COMPRESSION_ALGORITHM) != null;
++	}
++
++
++	/**
++	 * Returns {@code true} if the encrypted key holds a
++	 * {@code {"recipients":[...]}} JSON object, as read by the
++	 * multi-recipient decrypter, and a recipient header in it declares a
++	 * compression algorithm ({@code zip}).
++	 */
++	@SuppressWarnings("unchecked")
++	private static boolean nestedRecipientDeclaresCompression(final Base64URL encryptedKey) {
++
++		if (encryptedKey == null) {
++			return false;
++		}
++		List<Object> nested;
++		try {
++			nested = JSONObjectUtils.getJSONArray(JSONObjectUtils.parse(encryptedKey.decodeToString()), "recipients");
++		} catch (Exception e) {
++			return false; // a raw encrypted key
++		}
++		if (nested == null) {
++			return false;
++		}
++		for (Object recipientMap: nested) {
++			try {
++				if (declaresCompression(Recipient.parse((Map<String, Object>) recipientMap).getUnprotectedHeader())) {
++					return true;
++				}
++			} catch (Exception e) {
++				// not a recipient, ignore
++			}
++		}
++		return false;
++	}
++
++
+ 	/**
+ 	 * Returns the JSON object with the common members in general and
+ 	 * flattened JWE JSON serialisation.
+diff --git a/src/test/java/com/nimbusds/jose/JWEObjectJSONCompressedCipherTextTest.java b/src/test/java/com/nimbusds/jose/JWEObjectJSONCompressedCipherTextTest.java
+new file mode 100644
+index 00000000..9c2a06f4
+--- /dev/null
++++ b/src/test/java/com/nimbusds/jose/JWEObjectJSONCompressedCipherTextTest.java
+@@ -0,0 +1,257 @@
++/*
++ * nimbus-jose-jwt
++ *
++ * Licensed under the Apache License, Version 2.0 (the "License"); you may not use
++ * this file except in compliance with the License. You may obtain a copy of the
++ * License at
++ *
++ *    http://www.apache.org/licenses/LICENSE-2.0
++ *
++ * Unless required by applicable law or agreed to in writing, software distributed
++ * under the License is distributed on an "AS IS" BASIS, WITHOUT WARRANTIES OR
++ * CONDITIONS OF ANY KIND, either express or implied. See the License for the
++ * specific language governing permissions and limitations under the License.
++ */
++
++package com.nimbusds.jose;
++
++
++import com.nimbusds.jose.crypto.DirectDecrypter;
++import com.nimbusds.jose.crypto.DirectEncrypter;
++import com.nimbusds.jose.crypto.MultiDecrypter;
++import com.nimbusds.jose.crypto.MultiEncrypter;
++import com.nimbusds.jose.jwk.JWK;
++import com.nimbusds.jose.jwk.JWKSet;
++import com.nimbusds.jose.jwk.OctetSequenceKey;
++import com.nimbusds.jose.jwk.gen.OctetSequenceKeyGenerator;
++import com.nimbusds.jose.util.DeflateUtils;
++import com.nimbusds.jose.util.JSONObjectUtils;
++import org.junit.Test;
++
++import java.nio.charset.StandardCharsets;
++import java.security.SecureRandom;
++import java.util.ArrayList;
++import java.util.List;
++import java.util.Map;
++
++import static org.junit.Assert.*;
++
++
++/**
++ * Tests the compressed cipher text length limit in
++ * {@link JWEObjectJSON#decrypt}.
++ */
++public class JWEObjectJSONCompressedCipherTextTest {
++
++
++	private static final EncryptionMethod ENC = EncryptionMethod.A256GCM;
++
++	private static final String EXPECTED_MESSAGE =
++		"The JWE compressed cipher text exceeds the maximum allowed length of " +
++		JWEObject.MAX_COMPRESSED_CIPHER_TEXT_LENGTH + " characters";
++
++
++	/** Incompressible text, so that the cipher text exceeds the limit. */
++	private static String incompressible(final int length) {
++		SecureRandom rnd = new SecureRandom();
++		char[] chars = new char[length];
++		for (int i = 0; i < length; i++) {
++			chars[i] = (char) ('!' + rnd.nextInt(94));
++		}
++		return new String(chars);
++	}
++
++
++	private static OctetSequenceKey dirKey() throws Exception {
++		return new OctetSequenceKeyGenerator(ENC.cekBitLength())
++			.keyID("A")
++			.algorithm(JWEAlgorithm.DIR)
++			.generate();
++	}
++
++
++	private static JWKSet twoRecipientKeys(final OctetSequenceKey dirKey) throws Exception {
++		OctetSequenceKey kw = new OctetSequenceKeyGenerator(128)
++			.keyID("B")
++			.algorithm(JWEAlgorithm.A128KW)
++			.generate();
++		List<JWK> keys = new ArrayList<>();
++		keys.add(dirKey);
++		keys.add(kw);
++		return new JWKSet(keys);
++	}
++
++
++	private static void assertRejected(final JWEObjectJSON jwe, final JWEDecrypter decrypter) {
++		try {
++			jwe.decrypt(decrypter);
++			fail("Expected JOSEException");
++		} catch (JOSEException e) {
++			assertEquals(EXPECTED_MESSAGE, e.getMessage());
++		}
++		assertEquals(JWEObject.State.ENCRYPTED, jwe.getState());
++	}
++
++
++	// Fix tests
++
++
++	@Test
++	public void testFlattened_compressedProtectedHeader_oversized_rejected()
++		throws Exception {
++
++		OctetSequenceKey key = dirKey();
++		JWEHeader header = new JWEHeader.Builder(JWEAlgorithm.DIR, ENC)
++			.compressionAlgorithm(CompressionAlgorithm.DEF)
++			.build();
++		JWEObjectJSON jwe = new JWEObjectJSON(header, new Payload(incompressible(150_000)));
++		jwe.encrypt(new DirectEncrypter(key));
++
++		JWEObjectJSON parsed = JWEObjectJSON.parse(jwe.serializeFlattened());
++		assertTrue(parsed.getCipherText().toString().length() > JWEObject.MAX_COMPRESSED_CIPHER_TEXT_LENGTH);
++
++		assertRejected(parsed, new DirectDecrypter(key));
++	}
++
++
++	@Test
++	public void testGeneral_compressedProtectedHeader_oversized_rejected()
++		throws Exception {
++
++		OctetSequenceKey key = dirKey();
++		JWKSet keys = twoRecipientKeys(key);
++
++		JWEHeader header = new JWEHeader.Builder(ENC)
++			.compressionAlgorithm(CompressionAlgorithm.DEF)
++			.build();
++		JWEObjectJSON jwe = new JWEObjectJSON(header, new Payload(incompressible(150_000)));
++		jwe.encrypt(new MultiEncrypter(keys));
++
++		JWEObjectJSON parsed = JWEObjectJSON.parse(jwe.serializeGeneral());
++
++		assertRejected(parsed, new MultiDecrypter(key));
++	}
++
++
++	@Test
++	@SuppressWarnings("unchecked")
++	public void testGeneral_zipInRecipientHeaderOnly_oversized_rejected()
++		throws Exception {
++
++		OctetSequenceKey key = dirKey();
++		JWKSet keys = twoRecipientKeys(key);
++
++		// Protected header has no zip; the plain text is itself a DEFLATE stream
++		JWEHeader header = new JWEHeader.Builder(ENC).build();
++		byte[] deflated = DeflateUtils.compress(incompressible(150_000).getBytes(StandardCharsets.UTF_8));
++		JWEObjectJSON jwe = new JWEObjectJSON(header, new Payload(deflated));
++		jwe.encrypt(new MultiEncrypter(keys));
++
++		Map<String, Object> general = jwe.toGeneralJSONObject();
++		boolean tampered = false;
++		for (Object o: (List<Object>) general.get("recipients")) {
++			Map<String, Object> recipient = (Map<String, Object>) o;
++			Map<String, Object> recipientHeader = (Map<String, Object>) recipient.get("header");
++			if ("A".equals(recipientHeader.get("kid"))) {
++				// Not covered by the authentication tag
++				recipientHeader.put("zip", "DEF");
++				tampered = true;
++			}
++		}
++		assertTrue(tampered);
++
++		JWEObjectJSON parsed = JWEObjectJSON.parse(JSONObjectUtils.toJSONString(general));
++		assertNull(parsed.getHeader().getCompressionAlgorithm());
++
++		assertRejected(parsed, new MultiDecrypter(key));
++	}
++
++
++	@Test
++	@SuppressWarnings("unchecked")
++	public void testFlattened_zipInSharedUnprotectedHeaderOnly_oversized_rejected()
++		throws Exception {
++
++		OctetSequenceKey key = dirKey();
++
++		JWEHeader header = new JWEHeader.Builder(JWEAlgorithm.DIR, ENC).build();
++		byte[] deflated = DeflateUtils.compress(incompressible(150_000).getBytes(StandardCharsets.UTF_8));
++		JWEObjectJSON jwe = new JWEObjectJSON(header, new Payload(deflated));
++		jwe.encrypt(new DirectEncrypter(key));
++
++		Map<String, Object> flattened = jwe.toFlattenedJSONObject();
++		Map<String, Object> unprotected = JSONObjectUtils.newJSONObject();
++		unprotected.put("zip", "DEF");
++		flattened.put("unprotected", unprotected);
++
++		JWEObjectJSON parsed = JWEObjectJSON.parse(JSONObjectUtils.toJSONString(flattened));
++
++		assertRejected(parsed, new DirectDecrypter(key));
++	}
++
++
++	// Behaviour tests, must pass before and after the fix
++
++
++	@Test
++	public void testFlattened_compressed_withinLimit_decrypts()
++		throws Exception {
++
++		OctetSequenceKey key = dirKey();
++		String text = incompressible(1000);
++		JWEHeader header = new JWEHeader.Builder(JWEAlgorithm.DIR, ENC)
++			.compressionAlgorithm(CompressionAlgorithm.DEF)
++			.build();
++		JWEObjectJSON jwe = new JWEObjectJSON(header, new Payload(text));
++		jwe.encrypt(new DirectEncrypter(key));
++
++		JWEObjectJSON parsed = JWEObjectJSON.parse(jwe.serializeFlattened());
++		parsed.decrypt(new DirectDecrypter(key));
++
++		assertEquals(JWEObject.State.DECRYPTED, parsed.getState());
++		assertEquals(text, parsed.getPayload().toString());
++	}
++
++
++	@Test
++	public void testGeneral_compressed_highlyCompressible_withinLimit_decrypts()
++		throws Exception {
++
++		OctetSequenceKey key = dirKey();
++		JWKSet keys = twoRecipientKeys(key);
++
++		StringBuilder sb = new StringBuilder();
++		for (int i = 0; i < 1_000_000; i++) {
++			sb.append('a');
++		}
++		JWEHeader header = new JWEHeader.Builder(ENC)
++			.compressionAlgorithm(CompressionAlgorithm.DEF)
++			.build();
++		JWEObjectJSON jwe = new JWEObjectJSON(header, new Payload(sb.toString()));
++		jwe.encrypt(new MultiEncrypter(keys));
++
++		JWEObjectJSON parsed = JWEObjectJSON.parse(jwe.serializeGeneral());
++		assertTrue(parsed.getCipherText().toString().length() < JWEObject.MAX_COMPRESSED_CIPHER_TEXT_LENGTH);
++		parsed.decrypt(new MultiDecrypter(key));
++
++		assertEquals(sb.toString(), parsed.getPayload().toString());
++	}
++
++
++	@Test
++	public void testFlattened_uncompressed_largeCipherText_decrypts()
++		throws Exception {
++
++		OctetSequenceKey key = dirKey();
++		String text = incompressible(150_000);
++		JWEHeader header = new JWEHeader.Builder(JWEAlgorithm.DIR, ENC).build();
++		JWEObjectJSON jwe = new JWEObjectJSON(header, new Payload(text));
++		jwe.encrypt(new DirectEncrypter(key));
++
++		JWEObjectJSON parsed = JWEObjectJSON.parse(jwe.serializeFlattened());
++		assertTrue(parsed.getCipherText().toString().length() > JWEObject.MAX_COMPRESSED_CIPHER_TEXT_LENGTH);
++		parsed.decrypt(new DirectDecrypter(key));
++
++		assertEquals(text, parsed.getPayload().toString());
++	}
++}
+diff --git a/src/test/java/com/nimbusds/jose/JWEObjectJSONNestedRecipientZipTest.java b/src/test/java/com/nimbusds/jose/JWEObjectJSONNestedRecipientZipTest.java
+new file mode 100644
+index 00000000..dd657279
+--- /dev/null
++++ b/src/test/java/com/nimbusds/jose/JWEObjectJSONNestedRecipientZipTest.java
+@@ -0,0 +1,137 @@
++/*
++ * nimbus-jose-jwt
++ *
++ * Copyright 2012-2026, Connect2id Ltd and contributors.
++ *
++ * Licensed under the Apache License, Version 2.0 (the "License"); you may not use
++ * this file except in compliance with the License. You may obtain a copy of the
++ * License at
++ *
++ *    http://www.apache.org/licenses/LICENSE-2.0
++ *
++ * Unless required by applicable law or agreed to in writing, software distributed
++ * under the License is distributed on an "AS IS" BASIS, WITHOUT WARRANTIES OR
++ * CONDITIONS OF ANY KIND, either express or implied. See the License for the
++ * specific language governing permissions and limitations under the License.
++ */
++
++package com.nimbusds.jose;
++
++
++import com.nimbusds.jose.crypto.MultiDecrypter;
++import com.nimbusds.jose.crypto.MultiEncrypter;
++import com.nimbusds.jose.jwk.JWK;
++import com.nimbusds.jose.jwk.JWKSet;
++import com.nimbusds.jose.jwk.OctetSequenceKey;
++import com.nimbusds.jose.jwk.gen.OctetSequenceKeyGenerator;
++import com.nimbusds.jose.util.Base64URL;
++import com.nimbusds.jose.util.DeflateUtils;
++import com.nimbusds.jose.util.JSONArrayUtils;
++import com.nimbusds.jose.util.JSONObjectUtils;
++import org.junit.Test;
++
++import java.security.SecureRandom;
++import java.util.ArrayList;
++import java.util.List;
++import java.util.Map;
++
++import static org.junit.Assert.*;
++
++
++/**
++ * Tests a flattened JWE whose encrypted key holds a
++ * {@code {"recipients":[...]}} JSON object with a {@code zip} in a recipient
++ * header, which {@link MultiDecrypter} joins with the protected header.
++ */
++public class JWEObjectJSONNestedRecipientZipTest {
++
++
++	private static final EncryptionMethod ENC = EncryptionMethod.A256GCM;
++
++
++	private static OctetSequenceKey dirKey() throws Exception {
++		return new OctetSequenceKeyGenerator(ENC.cekBitLength())
++			.keyID("A")
++			.algorithm(JWEAlgorithm.DIR)
++			.generate();
++	}
++
++
++	private static JWKSet twoRecipientKeys(final OctetSequenceKey dirKey) throws Exception {
++		OctetSequenceKey kw = new OctetSequenceKeyGenerator(128)
++			.keyID("B")
++			.algorithm(JWEAlgorithm.A128KW)
++			.generate();
++		List<JWK> keys = new ArrayList<>();
++		keys.add(dirKey);
++		keys.add(kw);
++		return new JWKSet(keys);
++	}
++
++
++	/**
++	 * Encrypts the plain text to keys A and B with no zip in the protected
++	 * header, then returns it as a flattened JWE whose encrypted key holds
++	 * the recipient A entry with "zip":"DEF" added to its header.
++	 */
++	@SuppressWarnings("unchecked")
++	private static JWEObjectJSON flattenedWithNestedZip(final OctetSequenceKey key, final byte[] plainText)
++		throws Exception {
++
++		JWEHeader header = new JWEHeader.Builder(ENC).build();
++		JWEObjectJSON jwe = new JWEObjectJSON(header, new Payload(plainText));
++		jwe.encrypt(new MultiEncrypter(twoRecipientKeys(key)));
++
++		Map<String, Object> general = jwe.toGeneralJSONObject();
++		Map<String, Object> recipientA = null;
++		for (Object o: (List<Object>) general.get("recipients")) {
++			Map<String, Object> recipient = (Map<String, Object>) o;
++			if ("A".equals(((Map<String, Object>) recipient.get("header")).get("kid"))) {
++				recipientA = recipient;
++			}
++		}
++		assertNotNull(recipientA);
++		((Map<String, Object>) recipientA.get("header")).put("zip", "DEF");
++
++		List<Object> nestedList = JSONArrayUtils.newJSONArray();
++		nestedList.add(recipientA);
++		Map<String, Object> nested = JSONObjectUtils.newJSONObject();
++		nested.put("recipients", nestedList);
++
++		Map<String, Object> flattened = JSONObjectUtils.newJSONObject();
++		flattened.put("protected", general.get("protected"));
++		flattened.put("iv", general.get("iv"));
++		flattened.put("ciphertext", general.get("ciphertext"));
++		flattened.put("tag", general.get("tag"));
++		flattened.put("encrypted_key", Base64URL.encode(JSONObjectUtils.toJSONString(nested)).toString());
++
++		JWEObjectJSON parsed = JWEObjectJSON.parse(JSONObjectUtils.toJSONString(flattened));
++		assertNull(parsed.getHeader().getCompressionAlgorithm());
++		assertNull(parsed.getUnprotectedHeader());
++		return parsed;
++	}
++
++
++	@Test
++	public void testNestedRecipientZip_oversizedCipherText_rejected()
++		throws Exception {
++
++		OctetSequenceKey key = dirKey();
++
++		byte[] random = new byte[150_000];
++		new SecureRandom().nextBytes(random);
++		JWEObjectJSON parsed = flattenedWithNestedZip(key, DeflateUtils.compress(random));
++		assertTrue(parsed.getCipherText().toString().length() > JWEObject.MAX_COMPRESSED_CIPHER_TEXT_LENGTH);
++
++		try {
++			parsed.decrypt(new MultiDecrypter(key));
++			fail("oversized compressed cipher text was decompressed (" + parsed.getPayload().toBytes().length + " bytes)");
++		} catch (JOSEException e) {
++			assertEquals(
++				"The JWE compressed cipher text exceeds the maximum allowed length of " +
++				JWEObject.MAX_COMPRESSED_CIPHER_TEXT_LENGTH + " characters",
++				e.getMessage());
++		}
++		assertEquals(JWEObject.State.ENCRYPTED, parsed.getState());
++	}
++}
+-- 
+2.56.1
+

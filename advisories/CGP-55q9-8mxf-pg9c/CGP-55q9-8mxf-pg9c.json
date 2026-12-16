@@ -1,0 +1,51 @@
+{
+  "id": "CGP-55q9-8mxf-pg9c",
+  "schema_version": "1.6.0",
+  "summary": "Improper Handling of Highly Compressed Data in JWEObjectJSON",
+  "details": "### Root Cause\n`JWEObjectJSON.decrypt()` calls `decrypter.decrypt()` immediately after verifying the encrypted state, but it fails to inspect `header.getCompressionAlgorithm()` or enforce any ciphertext-length check. The input-length guard present in the compact-serialization sibling (`JWEObject.java`) was never ported to `JWEObjectJSON.java`.\n\n### Attack Vectors and Impact\nAn attacker can submit a general or flattened JWE JSON-serialized input containing a highly compressed payload. Because there is no input-length check or compression algorithm inspection, the payload bypasses the input cap and reaches the unbounded decompression sink in `DeflateUtils`, leading to heap exhaustion and a remote Denial of Service (DoS).\n\n### Remediation\nPort the `resolveMaxCompressedCipherTextLength()` check from `JWEObject.decrypt()` into `JWEObjectJSON.decrypt()` before invoking the decrypter. Ensure that if the compression algorithm is set, the ciphertext length is validated against the maximum allowed compressed ciphertext length.",
+  "severity": [
+    {
+      "type": "CVSS_V3",
+      "score": "CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:N/I:N/A:H"
+    }
+  ],
+  "affected": [
+    {
+      "package": {
+        "ecosystem": "Maven",
+        "name": "com.nimbusds:nimbus-jose-jwt",
+        "purl": "pkg:maven/com.nimbusds/nimbus-jose-jwt"
+      },
+      "ranges": [
+        {
+          "type": "ECOSYSTEM",
+          "events": [
+            {
+              "introduced": "9.32"
+            },
+            {
+              "fixed": "10.10"
+            }
+          ]
+        }
+      ],
+      "database_specific": {
+        "cwe_ids": [
+          "CWE-409"
+        ],
+        "sink_locator": [
+          {
+            "class": "com.nimbusds.jose.JWEObjectJSON",
+            "method": "decrypt(JWEDecrypter)",
+            "file_line": "src/main/java/com/nimbusds/jose/JWEObjectJSON.java:550-571"
+          }
+        ]
+      }
+    }
+  ],
+  "published": "2026-12-16T16:00:00Z",
+  "modified": "2026-12-16T16:00:00Z",
+  "database_specific": {
+    "severity": "HIGH"
+  }
+}

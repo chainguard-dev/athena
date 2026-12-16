@@ -1,0 +1,60 @@
+{
+  "id": "CGP-p9w8-78mr-494m",
+  "schema_version": "1.6.0",
+  "summary": "StatefulRetryOperationsInterceptor derives cache keys from attacker-controlled args, enabling application-wide DoS by exhausting MapRetryContextCache",
+  "details": "### Root Cause\nWhen no `MethodArgumentsKeyGenerator` is configured, `StatefulRetryOperationsInterceptor.invoke()` builds the retry-state key directly from method arguments: for a single-argument method `defaultKey = args[0]` (line 157), otherwise `Arrays.asList(args)` (line 155). `createKey()` wraps it as `Arrays.asList(name, generatedKey)` (line 190). `RetryTemplate` stores this key in the shared `MapRetryContextCache` after the first failure, and the entry is NOT removed until the same key is re-presented and either succeeds or exhausts retries. `AnnotationAwareRetryOperationsInterceptor` uses ONE `MapRetryContextCache` instance for all `@Retryable(stateful=true)` and `@CircuitBreaker` methods (field at line 96). `MapRetryContextCache.put()` (line 78) checks `map.size() >= capacity` before put WITHOUT checking whether the key already exists, so even re-puts of existing circuit-breaker contexts are rejected at capacity. The default capacity is 4096 entries.\n\n### Affected Locations\n- `org.springframework.retry.interceptor.StatefulRetryOperationsInterceptor.invoke(MethodInvocation)` (lines 148–190): derives cache keys from attacker-controlled method arguments.\n- `org.springframework.retry.policy.MapRetryContextCache.put(Object, RetryContext)` (lines 75–82): enforces capacity without checking for existing keys, causing `RetryCacheCapacityExceededException` → `TerminatedRetryException` once full.\n- `org.springframework.retry.policy.SoftReferenceMapRetryContextCache.put(Object, RetryContext)` (lines 85–91): same capacity-check pattern, same vulnerability.\n\n### Attack Vectors\n- **Cache exhaustion via unique argument flooding**: A web endpoint delegates to `@Retryable(stateful=true) process(String orderId)` and throws on invalid orderId. Attacker sends 4096 HTTP requests each with a unique random orderId; each fails once, each leaves a cache entry keyed by that orderId. The next legitimate request to ANY stateful-retry or `@CircuitBreaker` method that encounters an error fails with `TerminatedRetryException(\"Could not register throwable\")`. Persists until restart.\n- **Cross-method impact**: Because `AnnotationAwareRetryOperationsInterceptor` uses a single shared `MapRetryContextCache` for all `@Retryable(stateful=true)` and `@CircuitBreaker` methods, exhausting the cache via one vulnerable endpoint denies stateful-retry service to all other methods in the application.\n\n### Impact\nAn attacker who can call a `@Retryable(stateful=true)` method with arguments of their choosing can fill the shared `MapRetryContextCache` (default capacity 4096) with distinct keys. Once full, every subsequent stateful-retry invocation across the whole application — including unrelated `@CircuitBreaker` methods — fails immediately with `TerminatedRetryException`, denying service to legitimate users until restart.\n\n### Trace\n`HTTP param` → `MethodInvocation.getArguments()` → `StatefulRetryOperationsInterceptor.java:155-157 defaultKey=args[0]` → `:190 Arrays.asList(name, generatedKey)` → `DefaultRetryState(key)` → `RetryTemplate.java:482 retryContextCache.put(key, context)` → `MapRetryContextCache.java:78 map.size()>=capacity` → `RetryCacheCapacityExceededException` → `TerminatedRetryException`",
+  "aliases": [
+    "GHSA-2827-2mxx-j8pv",
+    "CVE-2026-41710"
+  ],
+  "severity": [
+    {
+      "type": "CVSS_V3",
+      "score": "CVSS:3.1/AV:N/AC:H/PR:N/UI:N/S:U/C:N/I:N/A:H"
+    }
+  ],
+  "affected": [
+    {
+      "package": {
+        "ecosystem": "Maven",
+        "name": "org.springframework.retry:spring-retry",
+        "purl": "pkg:maven/org.springframework.retry/spring-retry"
+      },
+      "ranges": [
+        {
+          "type": "ECOSYSTEM",
+          "events": [
+            {
+              "introduced": "0"
+            },
+            {
+              "fixed": "2.0.13"
+            }
+          ]
+        }
+      ],
+      "database_specific": {
+        "cwe_ids": [
+          "CWE-400"
+        ],
+        "sink_locator": [
+          {
+            "class": "org.springframework.retry.interceptor.StatefulRetryOperationsInterceptor",
+            "method": "invoke(MethodInvocation)",
+            "file_line": "org/springframework/retry/interceptor/StatefulRetryOperationsInterceptor.java:148-190"
+          },
+          {
+            "class": "org.springframework.retry.policy.MapRetryContextCache",
+            "method": "put(Object,RetryContext)",
+            "file_line": "org/springframework/retry/policy/MapRetryContextCache.java:75-82"
+          }
+        ]
+      }
+    }
+  ],
+  "published": "2026-12-16T16:00:00Z",
+  "modified": "2026-12-16T16:00:00Z",
+  "database_specific": {
+    "severity": "MEDIUM"
+  }
+}
