@@ -4,14 +4,14 @@
 Reads every OSV-format advisory JSON (advisories/CGP-*/CGP-*.json) and writes:
 
 - ADVISORIES.md — an index table with the ecosystem, package name, affected
-  version range, latest upstream version, and upstream project link, each row
+  version range, latest upstream version, and upstream source link, each row
   linking to the advisory's rendered page.
 - docs/advisories/CGP-<id>.md — a readable page per advisory, built only from
   fields present in the JSON, linking back to the JSON source and patch files.
 
 The advisory values come straight from the JSON; nothing is computed or
-inferred. The only exception is the Latest and Upstream columns of the index,
-which are looked up from the deps.dev API (https://docs.deps.dev/api/v3/) at
+inferred. The only exception is the Latest column and the Source links of the
+index, which are looked up from the deps.dev API (https://docs.deps.dev/api/v3/) at
 generation time for Maven packages. They reflect the state of Maven Central
 when the script ran, so the index, and the result of --check, change when a
 package publishes a new release.
@@ -51,10 +51,11 @@ Run the script to regenerate after adding or changing advisories.
 
 The Latest column shows the newest stable release at the time the index was
 generated, followed in parentheses by a newer pre-release when one exists. Each
-version links to its page on Maven Central.
+version links to its page on Maven Central. The Source link next to a package
+points to its upstream source repository or project page.
 
-| Advisory | Ecosystem | Package | Introduced | Fixed | Latest | Upstream |
-|----------|-----------|---------|------------|-------|--------|----------|
+| Advisory | Ecosystem | Package | Introduced | Fixed | Latest |
+|----------|-----------|---------|------------|-------|--------|
 """
 
 
@@ -155,7 +156,7 @@ def version_key(version: str) -> tuple:
 
 
 def lookup_maven(name: str) -> tuple[str, str]:
-    """Return (latest cell, upstream cell) for a Maven group:artifact name.
+    """Return (latest cell, source link suffix) for a Maven group:artifact name.
 
     The latest cell shows the newest stable version. When a newer pre-release
     exists, it follows in parentheses.
@@ -167,7 +168,7 @@ def lookup_maven(name: str) -> tuple[str, str]:
         key=version_key,
     )
     if not versions or ":" not in name:
-        return DASH, DASH
+        return DASH, ""
 
     group, artifact = name.split(":", 1)
 
@@ -186,11 +187,11 @@ def lookup_maven(name: str) -> tuple[str, str]:
     reference = stable or latest
     version = fetch_json(f"{package_url}/versions/{urllib.parse.quote(reference, safe='')}")
     links = {link.get("label"): link.get("url") for link in (version or {}).get("links", [])}
-    upstream = links.get("HOMEPAGE") or links.get("SOURCE_REPO")
-    if not upstream or not upstream.startswith(("http://", "https://")):
-        return latest_cell, DASH
-    label = upstream.split("://", 1)[1].removeprefix("www.").rstrip("/")
-    return latest_cell, f"[{label}]({upstream})"
+    for label in ("SOURCE_REPO", "HOMEPAGE"):
+        source = (links.get(label) or "").removesuffix(".git")
+        if source.startswith(("http://", "https://")):
+            return latest_cell, f" ([Source]({source}))"
+    return latest_cell, ""
 
 
 def lookup_upstream(advisories: list[tuple[Path, dict]]) -> dict[tuple[str, str], tuple[str, str]]:
@@ -226,15 +227,14 @@ def render_index(
             name = package.get("name", DASH)
             introduced = ", ".join(iter_events(affected, "introduced")) or DASH
             fixed = ", ".join(iter_events(affected, "fixed")) or DASH
-            latest, project = upstream.get((ecosystem, name), (DASH, DASH))
+            latest, source = upstream.get((ecosystem, name), (DASH, ""))
             cells = (
                 f"[{advisory_id}]({page_link})",
                 ecosystem,
-                f"`{name}`",
+                f"`{name}`{source}",
                 introduced,
                 fixed,
                 latest,
-                project,
             )
             lines.append("| " + " | ".join(cells) + " |")
     return "\n".join(lines) + "\n"
