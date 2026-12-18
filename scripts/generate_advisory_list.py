@@ -16,6 +16,10 @@ generation time for Maven packages. They reflect the state of Maven Central
 when the script ran, so the index, and the result of --check, change when a
 package publishes a new release.
 
+The same lookup drives two checks on the index. A fixed version that was never
+published under the package name of the advisory is marked and explained in a
+Notes section, and a package listed in RELOCATIONS shows the name it moved to.
+
 Usage:
     python3 scripts/generate_advisory_list.py        # write the files
     python3 scripts/generate_advisory_list.py --check # exit 1 if out of date
@@ -33,6 +37,7 @@ import urllib.parse
 import urllib.request
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+from typing import NamedTuple
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 ADVISORIES_DIR = REPO_ROOT / "advisories"
@@ -43,6 +48,14 @@ DEPS_DEV_API = "https://api.deps.dev/v3/systems/maven/packages"
 MAVEN_CENTRAL_ARTIFACT = "https://central.sonatype.com/artifact"
 
 DASH = "—"
+WARNING = "⚠"
+
+# Maven packages that continued under new coordinates. Maintained by hand,
+# since neither the advisory JSON nor deps.dev records a relocation.
+RELOCATIONS = {
+    "com.jayway.restassured:rest-assured": "io.rest-assured:rest-assured",
+    "com.github.tomakehurst:wiremock-standalone": "org.wiremock:wiremock-standalone",
+}
 
 INDEX_HEADER = """# Advisory index
 
@@ -53,6 +66,10 @@ The Latest column shows the newest stable release at the time the index was
 generated, followed in parentheses by a newer pre-release when one exists. Each
 version links to its page on Maven Central. The Source link next to a package
 points to its upstream source repository or project page.
+
+A {warning} in the Fixed column marks a version that was never published under the
+package name of the advisory. The [notes](#notes) explain each case, and list
+the packages that moved to a new name.
 
 | Advisory | Ecosystem | Package | Introduced | Fixed | Latest |
 |----------|-----------|---------|------------|-------|--------|
@@ -155,8 +172,28 @@ def version_key(version: str) -> tuple:
     return tuple(key)
 
 
-def lookup_maven(name: str) -> tuple[str, str]:
-    """Return (latest cell, source link suffix) for a Maven group:artifact name.
+class PackageInfo(NamedTuple):
+    """What the index shows about a package beyond the advisory JSON."""
+
+    latest: str = DASH  # markdown for the Latest cell
+    source: str = ""  # markdown suffix for the Package cell, may be empty
+    versions: frozenset = frozenset()  # every published version
+
+
+def source_url(url: str) -> str:
+    """Normalize a source repository URL from a POM into a browsable link."""
+    url = url.removesuffix(".git")
+    # Apache gitbox URLs from POMs are often dead; every gitbox repository is
+    # mirrored on GitHub under the apache organization.
+    gitbox = re.match(
+        r"https?://gitbox\.apache\.org/repos/asf(?:\?p=|/)([\w.-]+?)(?:\.git)?(?:[;/?].*)?$",
+        url,
+    )
+    return f"https://github.com/apache/{gitbox.group(1)}" if gitbox else url
+
+
+def lookup_maven(name: str) -> PackageInfo:
+    """Look up a Maven group:artifact name on deps.dev.
 
     The latest cell shows the newest stable version. When a newer pre-release
     exists, it follows in parentheses.
@@ -168,7 +205,7 @@ def lookup_maven(name: str) -> tuple[str, str]:
         key=version_key,
     )
     if not versions or ":" not in name:
-        return DASH, ""
+        return PackageInfo()
 
     group, artifact = name.split(":", 1)
 
@@ -187,27 +224,28 @@ def lookup_maven(name: str) -> tuple[str, str]:
     reference = stable or latest
     version = fetch_json(f"{package_url}/versions/{urllib.parse.quote(reference, safe='')}")
     links = {link.get("label"): link.get("url") for link in (version or {}).get("links", [])}
+    source = ""
     for label in ("SOURCE_REPO", "HOMEPAGE"):
-        source = (links.get(label) or "").removesuffix(".git")
-        if source.startswith(("http://", "https://")):
-            return latest_cell, f" ([Source]({source}))"
-    return latest_cell, ""
+        url = source_url(links.get(label) or "")
+        if url.startswith(("http://", "https://")):
+            source = f" ([Source]({url}))"
+            break
+    return PackageInfo(latest_cell, source, frozenset(versions))
 
 
-def lookup_upstream(advisories: list[tuple[Path, dict]]) -> dict[tuple[str, str], tuple[str, str]]:
-    """Look up the latest version and upstream link for every affected package."""
-    names = sorted(
-        {
-            affected.get("package", {}).get("name", "")
-            for _, data in advisories
-            for affected in data.get("affected", [])
-            if affected.get("package", {}).get("ecosystem") == "Maven"
-        }
-        - {""}
-    )
+def lookup_upstream(advisories: list[tuple[Path, dict]]) -> dict[tuple[str, str], PackageInfo]:
+    """Look up every affected Maven package, and the package it moved to."""
+    names = {
+        affected.get("package", {}).get("name", "")
+        for _, data in advisories
+        for affected in data.get("affected", [])
+        if affected.get("package", {}).get("ecosystem") == "Maven"
+    } - {""}
+    names |= {RELOCATIONS[name] for name in names if name in RELOCATIONS}
+    ordered = sorted(names)
     with ThreadPoolExecutor(max_workers=8) as pool:
-        results = pool.map(lookup_maven, names)
-        return {("Maven", name): result for name, result in zip(names, results)}
+        results = pool.map(lookup_maven, ordered)
+        return {("Maven", name): result for name, result in zip(ordered, results)}
 
 
 # --- index -----------------------------------------------------------------
@@ -215,28 +253,56 @@ def lookup_upstream(advisories: list[tuple[Path, dict]]) -> dict[tuple[str, str]
 
 def render_index(
     advisories: list[tuple[Path, dict]],
-    upstream: dict[tuple[str, str], tuple[str, str]],
+    upstream: dict[tuple[str, str], PackageInfo],
 ) -> str:
-    lines = [INDEX_HEADER.rstrip("\n")]
+    lines = [INDEX_HEADER.replace("{warning}", WARNING).rstrip("\n")]
+    notes: list[str] = []
     for path, data in advisories:
         advisory_id = data.get("id", path.parent.name)
         page_link = rellink(page_path_for(data, path), REPO_ROOT)
+        advisory_link = f"[{advisory_id}]({page_link})"
         for affected in data.get("affected", []):
             package = affected.get("package", {})
             ecosystem = package.get("ecosystem", DASH)
             name = package.get("name", DASH)
-            introduced = ", ".join(iter_events(affected, "introduced")) or DASH
-            fixed = ", ".join(iter_events(affected, "fixed")) or DASH
-            latest, source = upstream.get((ecosystem, name), (DASH, ""))
+            info = upstream.get((ecosystem, name), PackageInfo())
+            moved_to = RELOCATIONS.get(name) if ecosystem == "Maven" else None
+            moved = upstream.get((ecosystem, moved_to), PackageInfo())
+
+            # A fixed version can only be checked when the package is known.
+            fixed_versions = iter_events(affected, "fixed")
+            missing = [v for v in fixed_versions if info.versions and v not in info.versions]
+            fixed_cells = [f"{v} {WARNING}" if v in missing else v for v in fixed_versions]
+
+            name_cell = f"`{name}`{info.source}"
+            if moved_to:
+                name_cell += f", moved to `{moved_to}`{moved.source}"
             cells = (
-                f"[{advisory_id}]({page_link})",
+                advisory_link,
                 ecosystem,
-                f"`{name}`{source}",
-                introduced,
-                fixed,
-                latest,
+                name_cell,
+                ", ".join(iter_events(affected, "introduced")) or DASH,
+                ", ".join(fixed_cells) or DASH,
+                info.latest,
             )
             lines.append("| " + " | ".join(cells) + " |")
+
+            for version in missing:
+                note = f"- {advisory_link}: fixed version {version} was never published as `{name}`."
+                if moved_to and version in moved.versions:
+                    note += f" It exists as `{moved_to}`."
+                notes.append(note)
+
+            if moved_to:
+                note = (
+                    f"- `{name}` moved to `{moved_to}`, where the latest version is"
+                    f" {moved.latest}. The Latest column shows the last version under the old name."
+                )
+                if note not in notes:
+                    notes.append(note)
+
+    if notes:
+        lines += ["", "## Notes", "", *notes]
     return "\n".join(lines) + "\n"
 
 
